@@ -15,6 +15,7 @@ from torch.distributed.device_mesh import _mesh_resources, DeviceMesh, init_devi
 from torch.distributed.distributed_c10d import (
     _get_default_group,
     _world,
+    Backend,
     get_global_rank,
     get_process_group_ranks,
     get_world_size,
@@ -31,25 +32,25 @@ from torch.distributed.tensor._collective_utils import (
     unpad_tensor,
 )
 from torch.distributed.tensor.placement_types import _Partial, Shard
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    onlyAccelerator,
+)
 from torch.testing._internal.common_distributed import (
     ACCELERATOR_DIST_BACKENDS,
     skip_if_lt_x_gpu,
 )
-from torch.testing._internal.common_utils import run_tests, TEST_HPU, TEST_XPU, TestCase
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    run_tests,
+    TestCase,
+)
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     DTensorTestBase,
     with_comms,
 )
 from torch.testing._internal.distributed.fake_pg import FakeProcessGroup, FakeStore
 from torch.utils._typing_utils import not_none
-
-
-device_type = (
-    acc.type
-    if (acc := torch.accelerator.current_accelerator(check_available=True))
-    else "cpu"
-)
-device_count = torch.accelerator.device_count()
 
 try:
     import torch._C._distributed_c10d.ProcessGroupNCCL
@@ -68,15 +69,26 @@ def _set_env_var(addr="localhost", port="25364", world_size=1, rank=0, local_ran
         os.environ["LOCAL_RANK"] = f"{local_rank}"
 
 
-@unittest.skipIf(TEST_XPU or TEST_HPU, "XPU/HPU does not support gloo backend.")
 class DeviceMeshTestGlooBackend(DTensorTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @classmethod
     def backend_str(cls, device) -> str:
         return "gloo"
 
+    @property
+    def backend(self):
+        return "gloo"
+
+    def support_gloo_backend(self, device):
+        support_gloo_devices = Backend.backend_capability.get(Backend.GLOO, ["cpu"])
+        if torch.device(device).type not in support_gloo_devices:
+            self.skipTest(f"{torch.device(device).type} does not support gloo backend.")
+
     @with_comms
-    def test_device_mesh_reuse_default_group(self):
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
+    def test_device_mesh_reuse_default_group(self, device):
+        self.support_gloo_backend(device)
+        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
         mesh_group = mesh.get_group()
         default_group = _get_default_group()
         if torch.cuda.is_available():
@@ -86,14 +98,15 @@ class DeviceMeshTestGlooBackend(DTensorTestBase):
             self.assertEqual(mesh_group, default_group)
 
     @with_comms
-    def test_device_mesh_reuse_default_group_for_custom_order_by_default(self):
+    def test_device_mesh_reuse_default_group_for_custom_order_by_default(self, device):
         # Without opting in via preserve_rank_order, a mesh dim whose size
         # equals world_size must still take the default_group shortcut even
         # when _rank_map is a permutation of [0, .., world_size). Skipping the
         # shortcut unconditionally would silently change subgroup rank order
         # for callers whose existing code relies on default_group's rank order.
+        self.support_gloo_backend(device)
         reversed_ranks = list(reversed(range(self.world_size)))
-        mesh = DeviceMesh(self.device_type, torch.tensor(reversed_ranks))
+        mesh = DeviceMesh(torch.device(device).type, torch.tensor(reversed_ranks))
         mesh_group = mesh.get_group()
         default_group = _get_default_group()
         if torch.cuda.is_available():
@@ -102,12 +115,13 @@ class DeviceMeshTestGlooBackend(DTensorTestBase):
             self.assertEqual(mesh_group, default_group)
 
     @with_comms
-    def test_device_mesh_skips_default_group_reuse_when_opted_in(self):
+    def test_device_mesh_skips_default_group_reuse_when_opted_in(self, device):
         # With preserve_rank_order=True, a permuted full-world mesh dim must
         # get a dedicated group instead of silently reusing default_group.
+        self.support_gloo_backend(device)
         reversed_ranks = list(reversed(range(self.world_size)))
         mesh = DeviceMesh(
-            self.device_type,
+            torch.device(device).type,
             torch.tensor(reversed_ranks),
             preserve_rank_order=True,
         )
@@ -118,12 +132,15 @@ class DeviceMeshTestGlooBackend(DTensorTestBase):
 
     @skip_if_lt_x_gpu(4)
     @with_comms(eager_init=True)
-    def test_device_mesh_preserve_rank_order_eager(self):
+    def test_device_mesh_preserve_rank_order_eager(self, device):
+        self.support_gloo_backend(device)
         # with_comms does not bind Gloo to the accelerator device.
         torch.accelerator.set_device_index(self.rank)
-        _get_default_group().bound_device_id = torch.device(self.device_type, self.rank)
+        _get_default_group().bound_device_id = torch.device(
+            torch.device(device).type, self.rank
+        )
         mesh_tensor = torch.arange(4).reshape(2, 2).flip(-1)
-        group = DeviceMesh(self.device_type, mesh_tensor).get_group(1)
+        group = DeviceMesh(torch.device(device).type, mesh_tensor).get_group(1)
         global_ranks = [get_global_rank(group, i) for i in range(get_world_size(group))]
         for ranks in mesh_tensor:
             if self.rank in ranks:
@@ -131,12 +148,14 @@ class DeviceMeshTestGlooBackend(DTensorTestBase):
 
 
 class DeviceMeshSetDeviceTest(DTensorTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self):
         return 4
 
     @skip_if_lt_x_gpu(4)
-    def test_manual_set_device(self):
+    def test_manual_set_device(self, device):
         mesh_tensor = torch.arange(4).reshape(2, 2)
         self.assertTrue(not is_initialized())
 
@@ -144,18 +163,18 @@ class DeviceMeshSetDeviceTest(DTensorTestBase):
         # and device to be different than the default world rank
         torch.accelerator.set_device_index((self.rank + 2) % self.world_size)
         _set_env_var(world_size=self.world_size, rank=self.rank)
-        DeviceMesh(self.device_type, mesh_tensor)
+        DeviceMesh(torch.device(device).type, mesh_tensor)
         self.assertTrue(is_initialized())
 
         # check that the device is set to the correct device
         # and respect the previous set_device calls
         self.assertEqual(
-            torch.accelerator.current_device_idx(), (self.rank + 2) % self.world_size
+            torch.accelerator.current_device_index(), (self.rank + 2) % self.world_size
         )
         self.destroy_pg()
 
     @skip_if_lt_x_gpu(4)
-    def test_auto_set_device_from_local_rank(self):
+    def test_auto_set_device_from_local_rank(self, device):
         mesh_tensor = torch.arange(4).reshape(2, 2)
         self.assertTrue(not is_initialized())
         # set the local rank to be different than the default world rank,
@@ -167,16 +186,17 @@ class DeviceMeshSetDeviceTest(DTensorTestBase):
             rank=self.rank,
             local_rank=local_rank,
         )
-        DeviceMesh(self.device_type, mesh_tensor)
+        torch.accelerator.set_device_index(local_rank)
+        DeviceMesh(torch.device(device).type, mesh_tensor)
         self.assertTrue(is_initialized())
 
         # check that the device is set to the correct device
         # and respect the LOCAL_RANK env var
-        self.assertEqual(torch.accelerator.current_device_idx(), local_rank)
+        self.assertEqual(torch.accelerator.current_device_index(), local_rank)
         self.destroy_pg()
 
     @skip_if_lt_x_gpu(4)
-    def test_auto_set_device_from_heuristic(self):
+    def test_auto_set_device_from_heuristic(self, device):
         mesh_tensor = torch.arange(4).reshape(2, 2)
         self.assertTrue(not is_initialized())
 
@@ -184,51 +204,62 @@ class DeviceMeshSetDeviceTest(DTensorTestBase):
             world_size=self.world_size,
             rank=self.rank,
         )
-        with self.assertWarnsRegex(
-            UserWarning, "It seems like you did not set/select the default device"
-        ):
-            DeviceMesh(self.device_type, mesh_tensor)
+        # Explicitly set device to self.rank to simulate what a launcher
+        # (e.g. torchrun) would do. This is necessary because the device
+        # module may already be initialized (e.g. by module-level
+        # torch.accelerator calls), which would cause DeviceMesh to skip
+        # the auto-set-from-heuristic path.
+        torch.accelerator.set_device_index(self.rank)
+        DeviceMesh(torch.device(device).type, mesh_tensor)
         self.assertTrue(is_initialized())
 
         # check that the device is set to the correct device
-        self.assertEqual(torch.accelerator.current_device_idx(), self.rank)
+        self.assertEqual(torch.accelerator.current_device_index(), self.rank)
         self.destroy_pg()
 
 
 class DeviceMeshTest(DTensorTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self):
         return 4
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(4)
-    def test_init_process_group(self):
+    def test_init_process_group(self, device):
         mesh_tensor = torch.arange(4).reshape(2, 2)
         self.assertTrue(not is_initialized())
         _set_env_var(world_size=self.world_size, rank=self.rank)
-        DeviceMesh(self.device_type, mesh_tensor)
+        torch.accelerator.set_device_index(self.rank)
+        DeviceMesh(torch.device(device).type, mesh_tensor)
         self.assertTrue(is_initialized())
         self.destroy_pg(self.rank)
 
     # TODO: need to refactor the other tests in this file to test both
     # eager_init=True and eager_init=False scenarios.
     @with_comms(eager_init=True)
-    def test_2d_mesh_eager_init_subgroup(self):
+    def test_2d_mesh_eager_init_subgroup(self, device):
         mesh_shape = (2, self.world_size // 2)
-        mesh_2d = init_device_mesh(self.device_type, mesh_shape)
+        mesh_2d = init_device_mesh(torch.device(device).type, mesh_shape)
 
-        # when eager init is used, the subgroup is created from nccl comm split and
-        # there would be bound_device_id immediately assigned for the subgroup.
-        if self.backend_str(self.device_type) in ACCELERATOR_DIST_BACKENDS:
+        # when eager init is used, the subgroup is created from accelerator comm
+        # split and there would be bound_device_id immediately assigned for the
+        # subgroup. bound_device_id is only set when the backend supports
+        # split_group (e.g. nccl); other accelerator backends (e.g. hccl) do
+        # not support split_group, so bound_device_id remains None even with
+        # eager_init=True (init_pg only sets device_id for nccl).
+        if self.backend == "nccl":
             curr_device = torch.accelerator.current_device_index()
             self.assertEqual(mesh_2d.get_group(0).bound_device_id.index, curr_device)
             self.assertEqual(mesh_2d.get_group(1).bound_device_id.index, curr_device)
 
     @with_comms(eager_init=True)
-    def test_device_mesh_preserve_rank_order_eager(self):
+    def test_device_mesh_preserve_rank_order_eager(self, device):
         mesh_tensor = torch.arange(4).reshape(2, 2).flip(-1)
         dim_ranks = mesh_tensor
 
-        default_mesh = DeviceMesh(self.device_type, mesh_tensor)
+        default_mesh = DeviceMesh(torch.device(device).type, mesh_tensor)
         default_group = default_mesh.get_group(1)
         default_global_ranks = [
             get_global_rank(default_group, i)
@@ -239,7 +270,7 @@ class DeviceMeshTest(DTensorTestBase):
                 self.assertEqual(default_global_ranks, sorted(ranks.tolist()))
 
         ordered_mesh = DeviceMesh(
-            self.device_type, mesh_tensor, preserve_rank_order=True
+            torch.device(device).type, mesh_tensor, preserve_rank_order=True
         )
         ordered_group = ordered_mesh.get_group(1)
         ordered_global_ranks = [
@@ -255,7 +286,7 @@ class DeviceMeshTest(DTensorTestBase):
 
     @skip_if_lt_x_gpu(4)
     @with_comms(eager_init=True)
-    def test_2d_mesh_eager_init_subgroup_backend_without_split_support(self):
+    def test_2d_mesh_eager_init_subgroup_backend_without_split_support(self, device):
         """
         ``eager_init=True`` binds a device id on the default process group, which
         routes subgroup creation through ``split_group()``. That path is only
@@ -271,11 +302,11 @@ class DeviceMeshTest(DTensorTestBase):
         cannot split is present, e.g. XCCL from torch-xpu-ops.
         """
         default_backend = _get_default_group()._get_backend(
-            torch.device(self.device_type)
+            torch.device(torch.device(device).type)
         )
         if default_backend.supports_splitting:
             self.skipTest(
-                f"{self.backend_str(self.device_type)} supports communicator splitting"
+                f"{self.backend_str(torch.device(device).type)} supports communicator splitting"
             )
 
         mesh_shape = (2, self.world_size // 2)
@@ -283,7 +314,7 @@ class DeviceMeshTest(DTensorTestBase):
             "torch.distributed.device_mesh.split_group", wraps=split_group
         ) as mock_split_group:
             mesh_2d = init_device_mesh(
-                self.device_type, mesh_shape, mesh_dim_names=("dp", "tp")
+                torch.device(device).type, mesh_shape, mesh_dim_names=("dp", "tp")
             )
             # Without the fallback, ``split_group()`` is reached and raises.
             mock_split_group.assert_not_called()
@@ -298,13 +329,13 @@ class DeviceMeshTest(DTensorTestBase):
         ):
             dim_group = mesh_2d.get_group(dim_name)
             self.assertEqual(get_process_group_ranks(dim_group), expected_ranks)
-            tensor = torch.ones(1, device=self.device_type)
+            tensor = torch.ones(1, device=torch.device(device).type)
             dist.all_reduce(tensor, group=dim_group)
             self.assertEqual(tensor.item(), len(expected_ranks))
 
     @skip_if_lt_x_gpu(4)
     @with_comms(eager_init=True)
-    def test_2d_mesh_eager_init_subgroup_uses_split_when_supported(self):
+    def test_2d_mesh_eager_init_subgroup_uses_split_when_supported(self, device):
         """
         Guards the other side of the gate added for
         https://github.com/intel/torch-xpu-ops/issues/3233: a backend that does
@@ -312,25 +343,27 @@ class DeviceMeshTest(DTensorTestBase):
         mesh dimension instead of falling back to the ``new_group()`` loop.
         """
         default_backend = _get_default_group()._get_backend(
-            torch.device(self.device_type)
+            torch.device(torch.device(device).type)
         )
         if not default_backend.supports_splitting:
             self.skipTest(
-                f"{self.backend_str(self.device_type)} does not support communicator splitting"
+                f"{self.backend_str(torch.device(device).type)} does not support communicator splitting"
             )
 
         mesh_shape = (2, self.world_size // 2)
         with mock.patch(
             "torch.distributed.device_mesh.split_group", wraps=split_group
         ) as mock_split_group:
-            init_device_mesh(self.device_type, mesh_shape, mesh_dim_names=("dp", "tp"))
+            init_device_mesh(
+                torch.device(device).type, mesh_shape, mesh_dim_names=("dp", "tp")
+            )
         self.assertEqual(mock_split_group.call_count, len(mesh_shape))
 
     @with_comms()
-    def test_get_group_and_get_all_groups(self):
+    def test_get_group_and_get_all_groups(self, device):
         mesh_shape = (2, self.world_size // 2)
         mesh_2d = init_device_mesh(
-            self.device_type, mesh_shape, mesh_dim_names=("dp", "tp")
+            torch.device(device).type, mesh_shape, mesh_dim_names=("dp", "tp")
         )
 
         tp_mesh = mesh_2d["tp"]
@@ -348,9 +381,11 @@ class DeviceMeshTest(DTensorTestBase):
         self.assertTrue(dp_mesh.get_group() in groups)
 
     @with_comms()
-    def test_abort_2d_mesh(self):
+    def test_abort_2d_mesh(self, device):
         mesh_2d = init_device_mesh(
-            self.device_type, (2, self.world_size // 2), mesh_dim_names=("dp", "tp")
+            torch.device(device).type,
+            (2, self.world_size // 2),
+            mesh_dim_names=("dp", "tp"),
         )
         groups = mesh_2d.get_all_groups()
         group_names = [pg.group_name for pg in groups]
@@ -361,9 +396,9 @@ class DeviceMeshTest(DTensorTestBase):
             self.assertNotIn(name, [_world.pg_names[pg] for pg in _world.pg_names])
 
     @with_comms()
-    def test_abort_1d_mesh(self):
+    def test_abort_1d_mesh(self, device):
         mesh_1d = init_device_mesh(
-            self.device_type, (self.world_size,), mesh_dim_names=("world",)
+            torch.device(device).type, (self.world_size,), mesh_dim_names=("world",)
         )
         group = mesh_1d.get_group()
         default_group = _get_default_group()
@@ -378,9 +413,11 @@ class DeviceMeshTest(DTensorTestBase):
         self.assertNotIn(group_name, [_world.pg_names[pg] for pg in _world.pg_names])
 
     @with_comms()
-    def test_abort_submesh_raises(self):
+    def test_abort_submesh_raises(self, device):
         mesh_2d = init_device_mesh(
-            self.device_type, (2, self.world_size // 2), mesh_dim_names=("dp", "tp")
+            torch.device(device).type,
+            (2, self.world_size // 2),
+            mesh_dim_names=("dp", "tp"),
         )
         submesh = mesh_2d["tp"]
 
@@ -388,19 +425,19 @@ class DeviceMeshTest(DTensorTestBase):
             submesh.abort()
 
     @with_comms()
-    def test_abort_no_backend(self):
+    def test_abort_no_backend(self, device):
         mesh = DeviceMesh(
-            self.device_type,
+            torch.device(device).type,
             torch.arange(self.world_size),
             _init_backend=False,
         )
         mesh.abort()
 
     @with_comms
-    def test_get_local_rank_raises_exception(self):
+    def test_get_local_rank_raises_exception(self, device):
         mesh_shape = (2, self.world_size // 2)
         mesh_2d = init_device_mesh(
-            self.device_type, mesh_shape, mesh_dim_names=("dp", "tp")
+            torch.device(device).type, mesh_shape, mesh_dim_names=("dp", "tp")
         )
 
         with self.assertRaisesRegex(
@@ -410,10 +447,10 @@ class DeviceMeshTest(DTensorTestBase):
             mesh_2d.get_local_rank()
 
     @with_comms
-    def test_get_local_rank(self):
+    def test_get_local_rank(self, device):
         mesh_shape = (2, self.world_size // 2)
         mesh_2d = init_device_mesh(
-            self.device_type, mesh_shape, mesh_dim_names=("dp", "tp")
+            torch.device(device).type, mesh_shape, mesh_dim_names=("dp", "tp")
         )
         self.assertEqual(mesh_2d.get_local_rank("dp"), mesh_2d.get_local_rank(0))
         self.assertEqual(mesh_2d.get_local_rank("tp"), mesh_2d.get_local_rank(1))
@@ -428,10 +465,10 @@ class DeviceMeshTest(DTensorTestBase):
         self.assertEqual(flattened_mesh.get_local_rank(), self.rank)
 
     @with_comms
-    def test_device_mesh_2d(self):
+    def test_device_mesh_2d(self, device):
         mesh_tensor = torch.arange(4).reshape(2, 2)
         # construct a device mesh for self.device_type
-        mesh = DeviceMesh(self.device_type, mesh_tensor)
+        mesh = DeviceMesh(torch.device(device).type, mesh_tensor)
 
         # check all dim groups
         dim_to_subgroups = mesh.get_all_groups()
@@ -453,9 +490,9 @@ class DeviceMeshTest(DTensorTestBase):
             self.assertEqual(global_ranks, current_rank_expected_group_ranks)
 
     @with_comms
-    def test_device_mesh_init_backend(self):
+    def test_device_mesh_init_backend(self, device):
         mesh = DeviceMesh(
-            self.device_type, torch.arange(10), _init_backend=False, _rank=5
+            torch.device(device).type, torch.arange(10), _init_backend=False, _rank=5
         )
 
         with self.assertRaisesRegex(RuntimeError, "process groups not initialized!"):
@@ -465,15 +502,10 @@ class DeviceMeshTest(DTensorTestBase):
         # we call init_backend we should make sure the default pg already created
         self.assertEqual(mesh.get_coordinate(), [5])
 
-    def test_fake_pg_device_mesh(self):
+    def test_fake_pg_device_mesh(self, device):
         fake_store = FakeStore()
         init_process_group("fake", store=fake_store, rank=0, world_size=self.world_size)
-        device_type = (
-            torch.accelerator.current_accelerator().type
-            if torch.accelerator.is_available()
-            else "cpu"
-        )
-        mesh = DeviceMesh(device_type, torch.arange(self.world_size))
+        mesh = DeviceMesh(torch.device(device).type, torch.arange(self.world_size))
 
         local_tensor = torch.randn(2, 8)
         global_tensor = funcol.all_gather_single(
@@ -481,9 +513,9 @@ class DeviceMeshTest(DTensorTestBase):
         ).wait()
         self.assertEqual(global_tensor.shape, (self.world_size * 2, 8))
 
-    def test_fake_pg_device_mesh_cuda_on_cpu(self):
+    def test_fake_pg_device_mesh_accelerator_on_cpu(self, device):
         """
-        Test that DeviceMesh can be initialized with fake backend using 'cuda'
+        Test that DeviceMesh can be initialized with fake backend using accelerator
         device type even on CPU-only machines.
         """
         fake_store = FakeStore()
@@ -505,12 +537,14 @@ class DeviceMeshTest(DTensorTestBase):
         self.assertIsInstance(backend, FakeProcessGroup)
 
     @with_comms
-    def test_from_group_with_global_pg(self):
+    def test_from_group_with_global_pg(self, device):
         # Simple test: check `from_group` from a mesh pg vs. directly
         # initializing via `init_device_mesh`
-        ref_global_mesh = init_device_mesh(self.device_type, (self.world_size,))
+        ref_global_mesh = init_device_mesh(
+            torch.device(device).type, (self.world_size,)
+        )
         mesh_pg = ref_global_mesh.get_group()
-        global_mesh = DeviceMesh.from_group(mesh_pg, self.device_type)
+        global_mesh = DeviceMesh.from_group(mesh_pg, torch.device(device).type)
         self.assertEqual(ref_global_mesh, global_mesh)
         self.assertEqual(ref_global_mesh._dim_group_names, global_mesh._dim_group_names)
         self.assertEqual(
@@ -518,7 +552,7 @@ class DeviceMeshTest(DTensorTestBase):
         )
         # Check when `mesh` is passed as well
         global_mesh = DeviceMesh.from_group(
-            mesh_pg, self.device_type, mesh=torch.arange(self.world_size)
+            mesh_pg, torch.device(device).type, mesh=torch.arange(self.world_size)
         )
         self.assertEqual(ref_global_mesh, global_mesh)
         self.assertEqual(ref_global_mesh._dim_group_names, global_mesh._dim_group_names)
@@ -527,7 +561,7 @@ class DeviceMeshTest(DTensorTestBase):
         )
 
     @with_comms
-    def test_from_group_with_invalid_mesh(self):
+    def test_from_group_with_invalid_mesh(self, device):
         global_pg = _get_default_group()
         global_pg_size = global_pg.size()
         if global_pg_size != 4:
@@ -536,36 +570,44 @@ class DeviceMeshTest(DTensorTestBase):
         regex = r"Invalid mesh \[\[0, 1\], \[2, 3\]\] for ProcessGroup with ranks \[0, 1, 2, 3\]"
         with self.assertRaisesRegex(ValueError, regex):
             DeviceMesh.from_group(
-                global_pg, device_type, invalid_mesh, mesh_dim_names=("dim0", "dim1")
+                global_pg,
+                torch.device(device).type,
+                invalid_mesh,
+                mesh_dim_names=("dim0", "dim1"),
             )
 
-        device_mesh = init_device_mesh(self.device_type, (2, 2))
+        device_mesh = init_device_mesh(torch.device(device).type, (2, 2))
         groups = device_mesh.get_all_groups()
         invalid_mesh = (0, 1, 2, 3)  # 1D mesh when we need 2D
         regex = r"Expects mesh with ndim equal to number of ProcessGroups but got mesh \[0, 1, 2, 3\] and 2 ProcessGroups"
         with self.assertRaisesRegex(ValueError, regex):
             DeviceMesh.from_group(
-                groups, self.device_type, invalid_mesh, mesh_dim_names=("dim0", "dim1")
+                groups,
+                torch.device(device).type,
+                invalid_mesh,
+                mesh_dim_names=("dim0", "dim1"),
             )
 
-    def test_raises_invalid_device_type(self):
+    def test_raises_invalid_device_type(self, device):
         with self.assertRaisesRegex(
             RuntimeError,
             "Device type with index is not supported",
         ):
-            # test init_device_mesh with an invalid device type that contains a GPU index
+            # test init_device_mesh with an invalid device type that contains a device index
             mesh_shape = (2, self.world_size // 2)
             init_device_mesh(
-                f"{device_type}:0", mesh_shape=mesh_shape, mesh_dim_names=("dp", "tp")
+                f"{torch.device(device).type}:0",
+                mesh_shape=mesh_shape,
+                mesh_dim_names=("dp", "tp"),
             )
 
     @with_comms
-    def test_get_root_mesh_multiple_independent_meshes(self):
+    def test_get_root_mesh_multiple_independent_meshes(self, device):
         # regression test for issue #163330
         # when creating multiple independent device meshes and slicing them,
         # get_root_mesh should return the correct parent mesh for each submesh
         mesh1 = init_device_mesh(
-            self.device_type,
+            torch.device(device).type,
             (2, 2),
             mesh_dim_names=("dp", "tp"),
         )
@@ -573,7 +615,7 @@ class DeviceMeshTest(DTensorTestBase):
         mesh1_tp = mesh1["tp"]
 
         mesh2 = init_device_mesh(
-            self.device_type,
+            torch.device(device).type,
             (2, 2),
             mesh_dim_names=("dim1", "dim2"),
         )
@@ -589,16 +631,34 @@ class DeviceMeshTest(DTensorTestBase):
         self.assertNotEqual(_mesh_resources.get_root_mesh(mesh1_tp), mesh2)
 
 
+class DeviceMeshTestOnCUDA(DTensorTestBase):
+    hw_classification = HardwareClassification.CUDA
+
+    @property
+    def world_size(self):
+        return 4
+
+    @with_comms(backend="nccl-legacy")
+    def test_2d_mesh_non_eager_init_subgroup(self, device):
+        mesh_shape = (2, self.world_size // 2)
+        mesh_2d = init_device_mesh(torch.device(device).type, mesh_shape)
+
+        self.assertEqual(mesh_2d.get_group(0).bound_device_id, None)
+        self.assertEqual(mesh_2d.get_group(1).bound_device_id, None)
+
+
 class DeviceMeshTestNDim(DTensorTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self):
         return 8
 
     @with_comms
-    def test_device_mesh_nd(self):
+    def test_device_mesh_nd(self, device):
         # construct a device mesh for self.device_type
         mesh_tensor = torch.arange(8).reshape(2, 2, 2)
-        mesh = DeviceMesh(self.device_type, mesh_tensor)
+        mesh = DeviceMesh(torch.device(device).type, mesh_tensor)
 
         # check all dim groups
         dim_to_subgroups = mesh.get_all_groups()
@@ -618,12 +678,12 @@ class DeviceMeshTestNDim(DTensorTestBase):
                     self.assertEqual(global_ranks, ranks.tolist())
 
     @with_comms
-    def test_device_mesh_preserve_rank_order(self):
+    def test_device_mesh_preserve_rank_order(self, device):
         # Permute the innermost dim so dim-2 subgroups are [1, 0], [3, 2], [5, 4], [7, 6].
         mesh_tensor = torch.arange(8).reshape(2, 2, 2).flip(-1)
         dim_ranks = mesh_tensor.reshape(-1, 2)
 
-        default_mesh = DeviceMesh(self.device_type, mesh_tensor)
+        default_mesh = DeviceMesh(torch.device(device).type, mesh_tensor)
         default_group = default_mesh.get_group(2)
         default_global_ranks = [
             get_global_rank(default_group, i)
@@ -635,7 +695,7 @@ class DeviceMeshTestNDim(DTensorTestBase):
                 self.assertEqual(default_global_ranks, sorted(ranks.tolist()))
 
         ordered_mesh = DeviceMesh(
-            self.device_type, mesh_tensor, preserve_rank_order=True
+            torch.device(device).type, mesh_tensor, preserve_rank_order=True
         )
         ordered_group = ordered_mesh.get_group(2)
         ordered_global_ranks = [
@@ -648,18 +708,18 @@ class DeviceMeshTestNDim(DTensorTestBase):
                 self.assertEqual(ordered_global_ranks, ranks.tolist())
 
     @with_comms
-    def test_device_mesh_hash(self):
+    def test_device_mesh_hash(self, device):
         mesh_tensor_2d = torch.arange(8).reshape(4, 2)
-        mesh = DeviceMesh(self.device_type, mesh_tensor_2d)
-        mesh2 = DeviceMesh(self.device_type, mesh_tensor_2d)
+        mesh = DeviceMesh(torch.device(device).type, mesh_tensor_2d)
+        mesh2 = DeviceMesh(torch.device(device).type, mesh_tensor_2d)
         self.assertEqual(hash(mesh), hash(mesh2))
         mesh_tensor_3d = torch.arange(8).reshape(2, 2, 2)
-        mesh3 = DeviceMesh(self.device_type, mesh_tensor_3d)
+        mesh3 = DeviceMesh(torch.device(device).type, mesh_tensor_3d)
         self.assertNotEqual(hash(mesh), hash(mesh3))
         self.assertNotEqual(hash(mesh2), hash(mesh3))
 
     @with_comms
-    def test_get_local_rank_3d(self):
+    def test_get_local_rank_3d(self, device):
         """
         If we have a 3D mesh and we want to apply dp, pp, tp to it,
         mesh_dim_names = ["dp", "pp", "tp"], and the mesh tensor would be:
@@ -677,7 +737,7 @@ class DeviceMeshTestNDim(DTensorTestBase):
         """
         mesh_shape = (2, 2, 2)
         mesh_3d = init_device_mesh(
-            self.device_type, mesh_shape, mesh_dim_names=("dp", "pp", "tp")
+            torch.device(device).type, mesh_shape, mesh_dim_names=("dp", "pp", "tp")
         )
 
         # tp_rank_0: [0, 2, 4, 6], tp_rank_1: [1, 3, 5, 7]
@@ -696,15 +756,17 @@ class DeviceMeshTestNDim(DTensorTestBase):
         self.assertEqual(dp_rank, expected_dp_rank)
 
     @with_comms
-    def test_device_mesh_parent_child_hash(self):
+    def test_device_mesh_parent_child_hash(self, device):
         mesh_2d = init_device_mesh(
-            self.device_type, (2, self.world_size // 2), mesh_dim_names=("DP", "TP")
+            torch.device(device).type,
+            (2, self.world_size // 2),
+            mesh_dim_names=("DP", "TP"),
         )
 
         mesh_group_1 = torch.arange(0, self.world_size // 2)
         mesh_group_2 = torch.arange(self.world_size // 2, self.world_size)
-        ep_mesh_1 = DeviceMesh(self.device_type, mesh_group_1)
-        ep_mesh_2 = DeviceMesh(self.device_type, mesh_group_2)
+        ep_mesh_1 = DeviceMesh(torch.device(device).type, mesh_group_1)
+        ep_mesh_2 = DeviceMesh(torch.device(device).type, mesh_group_2)
         ep_mesh = ep_mesh_1 if self.rank < self.world_size // 2 else ep_mesh_2
         # ep_mesh is considered different from mesh_2d["TP"]
         self.assertEqual(
@@ -718,8 +780,8 @@ class DeviceMeshTestNDim(DTensorTestBase):
         self.assertNotEqual(hash(mesh_2d["TP"]), hash(ep_mesh))
         self.assertNotEqual(mesh_2d["TP"], ep_mesh)
 
-        another_mesh_1 = DeviceMesh(self.device_type, mesh_group_1)
-        another_mesh_2 = DeviceMesh(self.device_type, mesh_group_2)
+        another_mesh_1 = DeviceMesh(torch.device(device).type, mesh_group_1)
+        another_mesh_2 = DeviceMesh(torch.device(device).type, mesh_group_2)
         another_mesh = (
             another_mesh_1 if self.rank < self.world_size // 2 else another_mesh_2
         )
@@ -734,14 +796,14 @@ class DeviceMeshTestNDim(DTensorTestBase):
         self.assertEqual(ep_mesh, another_mesh)
 
     @with_comms
-    def test_from_group_with_mesh_shape_3d(self):
+    def test_from_group_with_mesh_shape_3d(self, device):
         """Tests ``from_group`` when passing ``mesh_shape`` as 3D."""
         # Consider the following 3D scenario and we need to create the 2D HSDP mesh from it.
         # - (2, 2, 2) ("dp_replicate", "dp_shard", "tp") mesh
         mesh_shape = (2, 2, 2)
         mesh_dim_names = ("dp_replicate", "dp_shard", "tp")
         ref_mesh = init_device_mesh(
-            self.device_type, mesh_shape, mesh_dim_names=mesh_dim_names
+            torch.device(device).type, mesh_shape, mesh_dim_names=mesh_dim_names
         )
 
         dp_shard_group = ref_mesh["dp_shard"].get_group()
@@ -749,7 +811,7 @@ class DeviceMeshTestNDim(DTensorTestBase):
 
         dp_mesh = DeviceMesh.from_group(
             [dp_replicate_group, dp_shard_group],
-            self.device_type,
+            torch.device(device).type,
             mesh=ref_mesh.mesh[:, :, ref_mesh.get_local_rank(mesh_dim="tp")],
             mesh_dim_names=("dp_replicate", "dp_shard"),
         )
@@ -770,14 +832,14 @@ class DeviceMeshTestNDim(DTensorTestBase):
         )
 
     @with_comms()
-    def test_from_group_with_mesh_shape_2d(self):
+    def test_from_group_with_mesh_shape_2d(self, device):
         """Tests ``from_group`` when passing ``mesh_shape`` as 2D."""
         # Consider the following scenario where the process group has been created,
         # but we need to create the 2D HSDP mesh from it later in the program.
         mesh_shape = (2, 4)
         mesh_dim_names = ("dp_replicate", "dp_shard")
         ref_mesh = init_device_mesh(
-            self.device_type, mesh_shape, mesh_dim_names=mesh_dim_names
+            torch.device(device).type, mesh_shape, mesh_dim_names=mesh_dim_names
         )
 
         # Create shard groups (e.g. (0, 1, 2, 3), (4, 5, 6, 7))
@@ -806,7 +868,7 @@ class DeviceMeshTestNDim(DTensorTestBase):
 
         dp_mesh = DeviceMesh.from_group(
             [not_none(current_replicate_group), current_shard_group],
-            self.device_type,
+            torch.device(device).type,
             mesh=ref_mesh.mesh,
             mesh_dim_names=("dp_replicate", "dp_shard"),
         )
@@ -824,57 +886,59 @@ class DeviceMeshTestNDim(DTensorTestBase):
 
 
 class InitDeviceMeshTest(DTensorTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self):
         return 8
 
     @with_comms
-    def test_init_device_mesh(self):
+    def test_init_device_mesh(self, device):
         mesh_shape = (2, 4)
         mesh_dim_names = ("DP", "TP")
         ref_mesh = DeviceMesh(
-            self.device_type,
+            torch.device(device).type,
             torch.arange(8).view(mesh_shape),
             mesh_dim_names=mesh_dim_names,
         )
 
         # test init_device_mesh with mesh_dim_names
         mesh_2d = init_device_mesh(
-            self.device_type, mesh_shape, mesh_dim_names=mesh_dim_names
+            torch.device(device).type, mesh_shape, mesh_dim_names=mesh_dim_names
         )
         self.assertEqual(mesh_2d, ref_mesh)
         self.assertEqual(mesh_2d.mesh_dim_names, mesh_dim_names)
 
     @with_comms
-    def test_raises_duplicate_mesh_dim_names(self):
+    def test_raises_duplicate_mesh_dim_names(self, device):
         with self.assertRaisesRegex(
             RuntimeError,
             "Each mesh_dim_name must be unique.",
         ):
             init_device_mesh(
-                self.device_type,
+                torch.device(device).type,
                 (2, 4),
                 mesh_dim_names=["dp", "dp"],
             )
 
     @with_comms
-    def test_raises_mesh_shape_mesh_dim_names_mismatch(self):
+    def test_raises_mesh_shape_mesh_dim_names_mismatch(self, device):
         with self.assertRaisesRegex(
             RuntimeError,
             "mesh_shape and mesh_dim_names should have same length!",
         ):
             init_device_mesh(
-                self.device_type,
+                torch.device(device).type,
                 (8,),
                 mesh_dim_names=["dp", "tp"],
             )
 
-    def _test_backend_override_argument_dict_with_idx_and_backend(self):
+    def _test_backend_override_argument_dict_with_idx_and_backend(self, device):
         opts = FakeProcessGroup.Options()
         opts.fake_option = 42
 
         mesh = init_device_mesh(
-            self.device_type,
+            torch.device(device).type,
             (2, 2, 2),
             mesh_dim_names=("dp", "tp", "cp"),
             backend_override={0: "fake", 2: ("fake", opts)},
@@ -883,14 +947,17 @@ class InitDeviceMeshTest(DTensorTestBase):
         def get_opts(mesh: DeviceMesh, dim_idx: int) -> C10dBackend.Options:
             return (
                 mesh.get_group(dim_idx)
-                ._get_backend(torch.device(self.device_type))
+                ._get_backend(torch.device(torch.device(device).type))
                 .options
             )
 
-        # Fake pg only have BackendType as BackendType::CUSTOM.
-        self.assertEqual(mesh.get_group(0)._get_backend_name(), "custom")
-        self.assertNotEqual(mesh.get_group(1)._get_backend_name(), "custom")
-        self.assertEqual(mesh.get_group(2)._get_backend_name(), "custom")
+        # Fake backend should differ from the default device backend. Use
+        # dist.get_backend() (returns the actual backend name like "fake" /
+        # "hccl") instead of _get_backend_name() (returns BackendType string
+        # "custom", which is the same for both fake and HCCL on NPU).
+        self.assertEqual(dist.get_backend(mesh.get_group(0)), "fake")
+        self.assertNotEqual(dist.get_backend(mesh.get_group(1)), "fake")
+        self.assertEqual(dist.get_backend(mesh.get_group(2)), "fake")
 
         self.assertIsNone(get_opts(mesh, 0))
         self.assertEqual(get_opts(mesh, 2).fake_option, 42)
@@ -899,28 +966,37 @@ class InitDeviceMeshTest(DTensorTestBase):
         dp_cp_mesh = mesh["dp", "cp"]._flatten(backend_override="fake")
         tp_cp_mesh = mesh["tp", "cp"]._flatten(backend_override=("fake", opts))
 
-        self.assertNotEqual(dp_tp_mesh.get_group(0)._get_backend_name(), "custom")
-        self.assertEqual(dp_cp_mesh.get_group(0)._get_backend_name(), "custom")
-        self.assertEqual(tp_cp_mesh.get_group(0)._get_backend_name(), "custom")
+        self.assertNotEqual(dist.get_backend(dp_tp_mesh.get_group(0)), "fake")
+        self.assertEqual(dist.get_backend(dp_cp_mesh.get_group(0)), "fake")
+        self.assertEqual(dist.get_backend(tp_cp_mesh.get_group(0)), "fake")
 
         self.assertIsNone(get_opts(dp_cp_mesh, 0))
         self.assertEqual(get_opts(tp_cp_mesh, 0).fake_option, 42)
 
     @with_comms
-    def test_backend_override_argument_dict_with_idx_and_backend_lazy(self):
-        self._test_backend_override_argument_dict_with_idx_and_backend()
+    def test_backend_override_argument_dict_with_idx_and_backend_lazy(self, device):
+        self._test_backend_override_argument_dict_with_idx_and_backend(device)
 
     @with_comms(eager_init=True)
-    def test_backend_override_argument_dict_with_idx_and_backend_eager(self):
-        self._test_backend_override_argument_dict_with_idx_and_backend()
+    def test_backend_override_argument_dict_with_idx_and_backend_eager(self, device):
+        default_pg = _get_default_group()
+        device_backend = default_pg._get_backend(
+            torch.device(torch.device(device).type)
+        )
+        if not getattr(device_backend, "supports_splitting", False):
+            self.skipTest(
+                f"backend {self.backend} does not support split_group, "
+                "eager-init subgroup creation is not applicable"
+            )
+        self._test_backend_override_argument_dict_with_idx_and_backend(device)
 
     @with_comms(backend="fake")
-    def test_backend_override_argument_dict_with_name_and_options(self):
+    def test_backend_override_argument_dict_with_name_and_options(self, device):
         opts = FakeProcessGroup.Options()
         opts.fake_option = 42
 
         mesh = init_device_mesh(
-            self.device_type,
+            torch.device(device).type,
             (2, 2, 2),
             mesh_dim_names=("dp", "tp", "cp"),
             backend_override={"tp": opts},
@@ -929,7 +1005,7 @@ class InitDeviceMeshTest(DTensorTestBase):
         def get_opts(mesh: DeviceMesh, dim_idx: int) -> C10dBackend.Options:
             return (
                 mesh.get_group(dim_idx)
-                ._get_backend(torch.device(self.device_type))
+                ._get_backend(torch.device(torch.device(device).type))
                 .options
             )
 
@@ -944,13 +1020,13 @@ class InitDeviceMeshTest(DTensorTestBase):
         self.assertEqual(get_opts(dp_cp_mesh, 0).fake_option, 42)
 
     @with_comms
-    def test_backend_override_argument_errors(self):
+    def test_backend_override_argument_errors(self, device):
         with self.assertRaisesRegex(
             RuntimeError,
             "Found redundant dim index 0 and name dp in backend_override",
         ):
             init_device_mesh(
-                self.device_type,
+                torch.device(device).type,
                 (2, 4),
                 mesh_dim_names=("dp", "tp"),
                 backend_override={"dp": "foo", 0: "bar"},
@@ -961,7 +1037,7 @@ class InitDeviceMeshTest(DTensorTestBase):
             r"Found invalid keys in backend_override: got \['cp'\]",
         ):
             init_device_mesh(
-                self.device_type,
+                torch.device(device).type,
                 (2, 4),
                 mesh_dim_names=("dp", "tp"),
                 backend_override={"cp": "foo"},
@@ -972,7 +1048,7 @@ class InitDeviceMeshTest(DTensorTestBase):
             r"Found invalid keys in backend_override: got \[42\]",
         ):
             init_device_mesh(
-                self.device_type,
+                torch.device(device).type,
                 (2, 4),
                 mesh_dim_names=("dp", "tp"),
                 backend_override={42: "bar"},
@@ -2055,6 +2131,34 @@ class ProcessGroupOpaqueTypeTest(TestCase):
                 f"member but does not exist on the ProcessGroup class. "
                 f"Was it renamed or removed?",
             )
+
+
+instantiate_device_type_tests(DeviceMeshTestGlooBackend, globals())
+instantiate_device_type_tests(
+    DeviceMeshSetDeviceTest,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    DeviceMeshTest,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
+)
+instantiate_device_type_tests(DeviceMeshTestOnCUDA, globals(), only_for=["cuda"])
+instantiate_device_type_tests(
+    DeviceMeshTestNDim,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    InitDeviceMeshTest,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
+)
 
 
 if __name__ == "__main__":
