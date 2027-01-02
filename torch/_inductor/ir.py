@@ -11268,7 +11268,7 @@ class FallbackKernel(ExternKernelAlloc):
             if type(value) is bool:
                 return True
             # `type(...) is int`, not isinstance: bool subclasses int, handled above.
-            if type(value) is int and has_integral_tensor:
+            if type(value) in (int, torch.SymInt) and has_integral_tensor:
                 return True
         return False
 
@@ -11348,17 +11348,23 @@ class FallbackKernel(ExternKernelAlloc):
 
         def maybe_wrap(value: Any, arg_info: torch._C.Argument) -> Any:
             # bool is a subclass of int; SymInt/SymFloat/SymBool are not int/float/complex.
-            if not isinstance(value, (int, float, complex, sympy.Expr)):
+            if not isinstance(
+                value, (int, float, complex, sympy.Expr, torch.SymInt, torch.SymFloat)
+            ):
                 return value
             if not is_tensor_slot(arg_info):
                 return value
             alias = arg_info.alias_info
             if alias is not None and alias.is_write:
                 return value
-            if isinstance(value, sympy.Expr):
+            if not isinstance(value, (int, float, complex)):
                 # A symbolic scalar is only known at runtime, so build the 0-d tensor
                 # at runtime; the proxy executor passes a SymInt in a Scalar slot.
-                dtype = scalar_dtype(0 if value.is_integer else 0.0)
+                if isinstance(value, sympy.Expr):
+                    is_integer = value.is_integer
+                else:
+                    is_integer = isinstance(value, torch.SymInt)
+                dtype = scalar_dtype(0 if is_integer else 0.0)
                 return pytree.tree_map(
                     lambda x: x.wrap_for_lowering() if isinstance(x, IRNode) else x,
                     cls.create(
