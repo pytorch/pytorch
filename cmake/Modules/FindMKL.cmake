@@ -13,7 +13,10 @@
 #  MKL_CDFT_LIBRARIES - list of libraries to add for the solvers
 
 # Do nothing if on ARM
-IF (CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64")
+IF (CPU_AARCH64)
+  IF (MKL_FIND_REQUIRED)
+    MESSAGE(FATAL_ERROR "MKL is not available on AArch64; use BLAS=OpenBLAS, NVPL or APL, or leave BLAS unset.")
+  ENDIF()
 RETURN()
 ENDIF()
 
