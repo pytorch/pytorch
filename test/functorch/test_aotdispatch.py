@@ -9334,6 +9334,9 @@ def forward(self, primals_1, tangents_1):
     def test_quantize_activation_duplicate_nodes(self):
         """Test both quantize_activation_fw and quantize_activation_bw handle duplicate nodes correctly"""
         import torch.fx as fx
+        from torch._functorch._aot_autograd.descriptors import (
+            SavedForBackwardsAOTOutput,
+        )
         from torch._functorch.partitioners import (
             quantize_activation_bw,
             quantize_activation_fw,
@@ -9367,6 +9370,9 @@ def forward(self, primals_1, tangents_1):
             y.meta["val"] = torch.randn(100, 100, dtype=torch.bfloat16)
             y.meta["tensor_meta"] = extract_tensor_metadata(y.meta["val"])
 
+            size = fwd_graph.placeholder("size")
+            size.meta["val"] = ShapeEnv().create_unbacked_symint()
+
             # Create a computation node that will be duplicated in outputs
             mul_node = fwd_graph.call_function(torch.ops.aten.mul.Tensor, (x, y))
             mul_node.meta["val"] = torch.randn(100, 100, dtype=torch.bfloat16)
@@ -9379,7 +9385,9 @@ def forward(self, primals_1, tangents_1):
             add_node.meta["tensor_meta"] = extract_tensor_metadata(add_node.meta["val"])
 
             # Create output with DUPLICATE nodes - mul_node appears at positions 0 and 2
-            fwd_graph.output((mul_node, add_node, mul_node))
+            output = fwd_graph.output((mul_node, add_node, mul_node, size))
+            output.meta["desc"] = [SavedForBackwardsAOTOutput(i) for i in range(4)]
+            output.meta["output_stack_traces"] = ["mul", "add", "mul", "size"]
 
             # Test the forward quantization function
             quantize_activation_fw(fwd_graph)
@@ -9388,9 +9396,16 @@ def forward(self, primals_1, tangents_1):
             fwd_output_node = fwd_graph.find_nodes(op="output")[0]
             fwd_output_args = fwd_output_node.args[0]
 
-            # Verify forward graph has the correct structure
-            self.assertGreaterEqual(
-                len(fwd_output_args), 3, "Should have at least the original 3 outputs"
+            # Scales go before the trailing symbolic outputs, including in
+            # the metadata snapshots taken during partitioning.
+            self.assertEqual(len(fwd_output_args), 6)
+            self.assertIs(fwd_output_args[-1], size)
+            self.assertEqual(
+                output.meta["desc"], [SavedForBackwardsAOTOutput(i) for i in range(6)]
+            )
+            self.assertEqual(
+                output.meta["output_stack_traces"],
+                ["mul", "add", "mul", None, None, "size"],
             )
 
             # Check that positions 0 and 2 reuse the same quantized node

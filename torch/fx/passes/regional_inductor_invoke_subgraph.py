@@ -40,10 +40,12 @@ def _compile_submod(
     else:
         compile_fn = compile_config.bw_compiler
 
-    for inp_node in sub_node.all_input_nodes[
-        1:
-    ]:  # exclude the graph module input to torch.ops.higher_order.invoke_subgraph
-        if hasattr(inp_node, "meta") and "val" in inp_node.meta:
+    # Match the positional call below. all_input_nodes drops repeated operands,
+    # e.g. when a saved forward result is also the incoming tangent.
+    for inp_node in sub_node.args[2:]:
+        if not isinstance(inp_node, torch.fx.Node):
+            fake_inputs.append(inp_node)
+        elif "val" in inp_node.meta:
             fake_inputs.append(inp_node.meta["val"])
         else:
             raise RuntimeError(

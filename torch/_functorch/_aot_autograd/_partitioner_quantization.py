@@ -18,6 +18,7 @@ from torch.fx.experimental.symbolic_shapes import (
     statically_known_true,
 )
 
+from .descriptors import SavedForBackwardsAOTOutput
 from .utils import _is_tangent
 
 
@@ -233,6 +234,18 @@ def quantize_activation_fw(graph: torch.fx.Graph, num_fwd_outputs: int = 0) -> N
         output_updated_args = (
             output_updated_args[:idx] + scale_nodes + output_updated_args[idx:]
         )
+        # Keep the output snapshots aligned. The new scales and the trailing
+        # symbolic sizes are all saved for backward.
+        if "desc" in output.meta:
+            output.meta["desc"] = output.meta["desc"][:idx] + [
+                SavedForBackwardsAOTOutput(i - num_fwd_outputs)
+                for i in range(idx, len(output_updated_args))
+            ]
+        if "output_stack_traces" in output.meta:
+            traces = output.meta["output_stack_traces"]
+            output.meta["output_stack_traces"] = (
+                traces[:idx] + [None] * len(scale_nodes) + traces[idx:]
+            )
 
     output.update_arg(0, tuple(output_updated_args))
     counters["inductor"]["activation_quantization_fwd_aten_pass"] += 1

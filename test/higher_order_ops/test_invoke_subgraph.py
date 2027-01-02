@@ -44,8 +44,15 @@ from torch._subclasses.functional_tensor import (
 )
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.graph import _BoxedCodeGen
-from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_FLASH_ATTENTION
-from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_cuda import (
+    PLATFORM_SUPPORTS_BF16,
+    PLATFORM_SUPPORTS_FLASH_ATTENTION,
+)
+from torch.testing._internal.common_device_type import (
+    dtypes,
+    instantiate_device_type_tests,
+    onlyCUDA,
+)
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     parametrize,
@@ -54,6 +61,7 @@ from torch.testing._internal.common_utils import (
     skipIfTorchDynamo,
     TEST_WITH_CROSSREF,
     TestCase,
+    xfailIfNoAcceleratorTriton,
 )
 from torch.testing._internal.inductor_utils import HAS_GPU
 from torch.testing._internal.triton_utils import (
@@ -3497,6 +3505,7 @@ class TestInvokeSubgraphAliases(TestCase):
     @parametrize("dynamic", (False, True))
     @torch._dynamo.config.patch(inline_single_use_invoke_subgraph=False)
     @inductor_config.patch(allow_buffer_reuse=True)
+    @xfailIfNoAcceleratorTriton
     def test_saved_input_lifetime(self, device, view, nested, dynamic):
         @nested_compile_region
         def inner(a, b):
@@ -3514,7 +3523,8 @@ class TestInvokeSubgraphAliases(TestCase):
             return region(x, x + 1).sum() + region(y, y + 1).sum()
 
         compiled = torch.compile(fn, fullgraph=True, dynamic=dynamic)
-        for rows in (4, 8, 4) if dynamic else (4, 4):
+        # Exercise both the square input and two different non-square shapes.
+        for rows in (4, 8, 4, 6) if dynamic else (4, 4):
             x = torch.randn(rows, 4, device=device, requires_grad=True)
             y = torch.randn(rows, 4, device=device, requires_grad=True)
             self._check_against_eager(compiled, fn, x, y)
@@ -3522,6 +3532,7 @@ class TestInvokeSubgraphAliases(TestCase):
     @parametrize("save_inputs", (False, True))
     @torch._dynamo.config.patch(inline_single_use_invoke_subgraph=False)
     @inductor_config.patch(allow_buffer_reuse=True)
+    @xfailIfNoAcceleratorTriton
     def test_saved_output_lifetime(self, device, save_inputs):
         # tanh saves its output, so the partitioned forward returns the same
         # buffer as its output and as a saved tensor.
@@ -3540,6 +3551,7 @@ class TestInvokeSubgraphAliases(TestCase):
     @parametrize("dynamic", (False, True))
     @torch._dynamo.config.patch(inline_single_use_invoke_subgraph=False)
     @inductor_config.patch(allow_buffer_reuse=True)
+    @xfailIfNoAcceleratorTriton
     def test_outputs_share_storage(self, device, op, dynamic):
         # matmul saves views of its inputs, cat returns two slices of one tensor
         # as gradients, and split saves two views of an intermediate.
@@ -3550,20 +3562,23 @@ class TestInvokeSubgraphAliases(TestCase):
             if op == "cat":
                 return torch.cat([a, b]) * 2
             left, right = torch.exp(a * b).split(4, dim=1)
-            return left.tanh() * right
+            return left * right
 
         def fn(x, y):
-            return region(x, x + 1).sum() + region(y, y + 1).sum()
+            # Different upstream gradients expose a swapped or repeated slice.
+            return region(x, y).square().sum() + region(y, x + 1).cos().sum()
 
         compiled = torch.compile(fn, fullgraph=True, dynamic=dynamic)
-        for rows in (8, 16) if dynamic else (8,):
+        for rows in (6, 16) if dynamic else (8,):
             x = torch.rand(rows, 8, device=device, requires_grad=True)
-            y = torch.rand(rows, 8, device=device, requires_grad=True)
+            y_rows = 2 * rows if op == "cat" else rows
+            y = torch.rand(y_rows, 8, device=device, requires_grad=True)
             self._check_against_eager(compiled, fn, x, y)
 
     @torch._dynamo.config.patch(
         trace_autograd_ops=True, inline_single_use_invoke_subgraph=False
     )
+    @xfailIfNoAcceleratorTriton
     def test_outputs_share_storage_train_step(self, device):
         # The forward and backward regions are in one graph, so the sizes of the
         # gradient slices must not come from an output of the forward region.
@@ -3590,31 +3605,273 @@ class TestInvokeSubgraphAliases(TestCase):
             self.assertEqual(compiled(x), model_ref(x))
             self.assertEqual(model.weight.grad, model_ref.weight.grad)
 
+    @torch._dynamo.config.patch(inline_single_use_invoke_subgraph=False)
+    @inductor_config.patch(
+        emulate_precision_casts=False, emulate_precision_casts_on_saved_tensors=True
+    )
+    @onlyCUDA
+    @dtypes(torch.bfloat16, torch.float16)
+    @requires_cuda_and_triton
+    def test_saved_visible_output_precision(self, device, dtype):
+        if dtype == torch.bfloat16 and not PLATFORM_SUPPORTS_BF16:
+            self.skipTest("Requires native bfloat16 support")
+
+        @nested_compile_region
+        def region(x):
+            y = x.sigmoid()
+            return y, y * y
+
+        # Inductor rounds a saved tensor to its storage dtype before reuse.
+        # Losing the saved descriptor lets the multiply use the fp32 sigmoid.
+        x = torch.full((64,), -1.0, dtype=dtype, device=device, requires_grad=True)
+        y, square = torch.compile(lambda x: region(x), fullgraph=True)(x)
+        self.assertEqual(square, y * y, atol=0, rtol=0)
+
     def test_unalias_outputs(self, device):
+        from torch._functorch._aot_autograd.descriptors import (
+            SavedForBackwardsAOTOutput,
+        )
+
         def fn(x, y):
             base = x.sin()
             view = base.view(base.shape[0] * 2, -1)
-            # The caller does not have this size, so this view gets copied
-            other_view = base.view(torch.cat([x, y]).shape[0], -1)
-            return base + 1, base, view, y.t(), None, view[1:], other_view, y
+            rows = torch.cat([x, y]).shape[0]
+            other_view = base[:, 1::2].view(rows, -1)
+            return base + 1, base, view, y.t(), None, view[1:], other_view, y, base
 
-        x = torch.randn(4, 6, device=device)
-        y = torch.randn(4, 6, device=device)
+        x = torch.randn(4, 12, device=device)
+        y = torch.randn(8, 12, device=device)
         gm = make_fx(fn, tracing_mode="symbolic")(x, y)
-        rebuild = _unalias_outputs(gm)
-
-        outputs = gm(x, y)
-        tensors = [out for out in outputs if isinstance(out, torch.Tensor)]
-        storages = {t.untyped_storage()._cdata for t in (*tensors, x, y)}
-        self.assertEqual(len(storages), len(tensors) + 2)
-        self.assertEqual(len(outputs), 4)
-        self.assertEqual(torch.fx.GraphModule({}, rebuild)(*outputs, x, y), fn(x, y))
+        meta = gm.graph.output_node().meta
+        saved = SavedForBackwardsAOTOutput(idx=0)
+        meta["desc"] = [None] * 8 + [saved]
+        meta["output_stack_traces"] = [
+            "add",
+            "sin",
+            "view",
+            "transpose",
+            None,
+            "slice",
+            "reshape",
+            None,
+            "saved",
+        ]
+        rebuild = torch.fx.GraphModule({}, _unalias_outputs(gm))
+        self.assertEqual(meta["desc"], [None, saved, None])
+        self.assertEqual(meta["output_stack_traces"], ["add", "sin", None])
+        for arg in (y, y[:2]):
+            outputs = gm(x, arg)
+            tensors = [out for out in outputs if isinstance(out, torch.Tensor)]
+            storages = {t.untyped_storage()._cdata for t in (*tensors, x, arg)}
+            self.assertEqual(len(storages), len(tensors) + 2)
+            # Just the fresh result, base and None. No clone or shape output.
+            self.assertEqual(len(outputs), 3)
+            self.assertEqual(len(tensors), 2)
+            actual = rebuild(*outputs, x, arg)
+            expected = fn(x, arg)
+            self.assertEqual(actual, expected)
+            self.assertEqual(actual[6].stride(), expected[6].stride())
+            self.assertEqual(actual[6].storage_offset(), expected[6].storage_offset())
+            self.assertTrue(torch._C._is_alias_of(actual[1], actual[6]))
 
         gm = make_fx(lambda x: (x.sin(), x.cos()[1:]), tracing_mode="symbolic")(x)
         self.assertIsNone(_unalias_outputs(gm))
 
+    def test_unalias_outputs_with_extra_bases(self, device):
+        # Returning a for the length of the last slice also means replaying
+        # the first slice, which in turn requires b. Both have visible views.
+        def fn(x, y, z):
+            a, b = x.nonzero(), y.nonzero()
+            torch._check(b.size(0) <= a.size(0))
+            torch._check(a.size(0) <= z.size(0))
+            r = z.exp()
+            return a[: b.size(0)], b.t(), r, r[: a.size(0)]
+
+        x = torch.tensor([1, 0, 1, 1, 0], device=device)
+        y = torch.tensor([0, 1, 0, 1, 0], device=device)
+        z = torch.randn(5, device=device)
+        gm = make_fx(fn, tracing_mode="symbolic")(x, y, z)
+        rebuild = torch.fx.GraphModule({}, _unalias_outputs(gm))
+        for arg in (x, x + 1):
+            outputs = gm(arg, y, z)
+            self.assertEqual(len(outputs), 3)
+            self.assertEqual(len({t.untyped_storage()._cdata for t in outputs}), 3)
+            self.assertEqual(rebuild(*outputs, arg, y, z), fn(arg, y, z))
+
+    def test_unalias_outputs_does_not_repeat_item(self, device):
+        def fn(x, y):
+            scale = x[0].item()
+            return y * scale, scale
+
+        x = torch.randn(4, device=device)
+        gm = make_fx(fn, tracing_mode="symbolic")(x, x.sin())
+        self.assertIsNone(_unalias_outputs(gm))
+
+    def test_unalias_returned_slice_length(self, device):
+        def fn(x, y):
+            length = x.item()
+            torch._check(length >= 0)
+            torch._check(length <= y.size(0))
+            return y[:length], length, y.cos()
+
+        x = torch.tensor(2, device=device)
+        y = torch.randn(8, device=device)
+        gm = make_fx(fn, tracing_mode="symbolic")(x, y)
+        meta = gm.graph.output_node().meta
+        meta["output_stack_traces"] = ["slice", "length", "cos"]
+        rebuild = torch.fx.GraphModule({}, _unalias_outputs(gm))
+        self.assertEqual(meta["output_stack_traces"], ["length", "cos"])
+        for length in (2, 5):
+            x.fill_(length)
+            outputs = gm(x, y)
+            self.assertEqual(outputs, (length, y.cos()))
+            self.assertEqual(rebuild(*outputs, x, y), fn(x, y))
+
+    def test_unalias_repeated_getitem(self, device):
+        x = torch.randn(4, 6, device=device)
+        gm = make_fx(lambda a: a.max(dim=1), tracing_mode="fake")(x)
+        output = gm.graph.output_node()
+        values, indices = output.args[0]
+        with gm.graph.inserting_before(output):
+            other = gm.graph.node_copy(values)
+        output.args = ((values, indices, other),)
+
+        rebuild = torch.fx.GraphModule({}, _unalias_outputs(gm))
+        outputs = gm(x)
+        self.assertEqual(len(outputs), 2)
+        a, b, c = rebuild(*outputs, x)
+        self.assertEqual((a, b), tuple(x.max(dim=1)))
+        self.assertIs(a, c)
+
+    def test_unalias_getitem_used_for_size(self, device):
+        def fn(x, y):
+            values, _, _ = torch.ops.aten._unique2.default(x)
+            torch._check(values.size(0) <= y.size(0))
+            return values, y[: values.size(0)]
+
+        x = torch.tensor([1, 2, 1, 3, 3], device=device)
+        y = torch.randn(9, device=device)
+        gm = make_fx(fn, tracing_mode="symbolic")(x, y)
+        output = gm.graph.output_node()
+        values, view = output.args[0]
+        # Read the same tuple element separately for the return and the size.
+        with gm.graph.inserting_before(output):
+            other = gm.graph.node_copy(values)
+        output.args = ((other, view),)
+
+        rebuild = torch.fx.GraphModule({}, _unalias_outputs(gm))
+        for arg in (x, torch.arange(5, device=device)):
+            outputs = gm(arg, y)
+            self.assertEqual(len(outputs), 1)
+            actual = rebuild(*outputs, arg, y)
+            self.assertEqual(actual, fn(arg, y))
+            self.assertTrue(torch._C._is_alias_of(actual[1], y))
+
+    def test_unalias_outputs_does_not_repeat_wait(self, device):
+        from torch._functorch._activation_offloading.offload_ops import (
+            reload,
+            wait_tensor,
+        )
+
+        def fn(x):
+            y = wait_tensor(reload(x, torch.device(device)), x)
+            return y[:2], y[2:]
+
+        x = torch.randn(4, 6)
+        gm = make_fx(fn, tracing_mode="fake")(x)
+        rebuild = _unalias_outputs(gm)
+        wait = torch.ops.ao.wait_tensor.default
+        self.assertEqual(len(gm.graph.find_nodes(op="call_function", target=wait)), 1)
+        self.assertEqual(len(rebuild.find_nodes(op="call_function", target=wait)), 0)
+        self.assertEqual(len(gm.graph.output_node().args[0]), 1)
+
+    def _repeated_call_outputs(self, gm):
+        calls = gm.graph.find_nodes(
+            op="call_function", target=torch.ops.higher_order.invoke_subgraph
+        )
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0].args[1], calls[1].args[1])
+        return gm.graph.output_node().args[0]
+
+    @parametrize("op", ("mul", "transpose", "sin"))
     @torch._dynamo.config.patch(inline_single_use_invoke_subgraph=False)
-    @inductor_config.patch(allow_buffer_reuse=True)
+    def test_alias_metadata_per_call(self, device, op):
+        @nested_compile_region
+        def region(a, b):
+            if op == "sin":
+                # Save exp without changing the partitioned output signature.
+                return (a + b).exp().sin()
+            if op == "transpose":
+                return (a * b).tanh().t()
+            return a * b
+
+        def fn(x, y):
+            return region(x, y), region(y + 1, x + 1)
+
+        backend = AotEagerAndRecordGraphs()
+        x = torch.rand(8, 6, device=device, requires_grad=True)
+        y = torch.rand(8, 6, device=device, requires_grad=True)
+        a, b = torch.compile(fn, fullgraph=True, backend=backend)(x, y)
+        self.assertFalse(torch._C._is_alias_of(a, b))
+        outputs = self._repeated_call_outputs(backend.fw_graphs[0])
+        self.assertFalse(
+            torch._C._is_alias_of(outputs[0].meta["val"], outputs[1].meta["val"])
+        )
+        if op == "sin":
+            _, _, saved_a, saved_b = outputs
+            self.assertFalse(
+                torch._C._is_alias_of(saved_a.meta["val"], saved_b.meta["val"])
+            )
+
+    @torch._dynamo.config.patch(inline_single_use_invoke_subgraph=False)
+    @parametrize("nested", (False, True))
+    @parametrize("transpose", (False, True))
+    def test_alias_metadata_backward_per_call(self, device, nested, transpose):
+        @nested_compile_region
+        def inner(a, b):
+            return torch.cat([a, b]) * 2
+
+        @nested_compile_region
+        def outer(a, b):
+            return inner(a, b)
+
+        region = outer if nested else inner
+
+        def fn(a, b, c, d):
+            if transpose:
+                a, b, c, d = a.t(), b.t(), c.t(), d.t()
+            return region(a, b), region(c, d)
+
+        backend = AotEagerAndRecordGraphs()
+        xs = [torch.randn(4, 6, device=device, requires_grad=True) for _ in range(4)]
+        ys = torch.compile(fn, fullgraph=True, backend=backend)(*xs)
+        tangents = [torch.randn_like(y) for y in ys]
+        grads = torch.autograd.grad(ys, xs, tangents)
+        self.assertEqual(grads, torch.autograd.grad(fn(*xs), xs, tangents))
+        gm = backend.bw_graphs[0]
+        outputs = self._repeated_call_outputs(gm)
+        grad_nodes = [out for out in outputs if out is not None]
+        for grad in grad_nodes:
+            # Follow each gradient view back to its own call's shared base.
+            call = grad
+            while call.target is not torch.ops.higher_order.invoke_subgraph:
+                call = call.args[0]
+            (base,) = (v for v in call.meta["val"] if isinstance(v, torch.Tensor))
+            self.assertTrue(torch._C._is_alias_of(grad.meta["val"], base))
+        a, b, c, d = (grad.meta["val"] for grad in grad_nodes)
+        self.assertTrue(torch._C._is_alias_of(a, b))
+        self.assertTrue(torch._C._is_alias_of(c, d))
+        self.assertFalse(torch._C._is_alias_of(a, c))
+
+    @torch._dynamo.config.patch(inline_single_use_invoke_subgraph=False)
+    @inductor_config.patch(
+        allow_buffer_reuse=True,
+        inplace_buffers=True,
+        cpp_wrapper=False,
+        fx_wrapper=False,
+        memory_planning=False,
+    )
+    @xfailIfNoAcceleratorTriton
     def test_fresh_output_reused(self, device):
         @nested_compile_region
         def region(a, b):
@@ -6846,6 +7103,8 @@ class TestInvokeSubgraphTrainStepCapture(TestCase):
             decompositions=torch._decomp.core_aten_decompositions()
         )
 
+        # exp saves its result. With sin the caller can reuse the input
+        # directly, so checkpointing no longer needs to recompute the region.
         @nested_compile_region(options=config)
         def nested_fn(x):
             return x.exp()

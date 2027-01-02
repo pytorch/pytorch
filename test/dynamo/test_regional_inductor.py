@@ -29,7 +29,10 @@ from torch.testing._internal.common_utils import (
     parametrize,
     skipIfTorchDynamo,
 )
-from torch.testing._internal.triton_utils import requires_gpu_and_triton
+from torch.testing._internal.triton_utils import (
+    requires_cuda_and_triton,
+    requires_gpu_and_triton,
+)
 
 
 device_type = acc.type if (acc := torch.accelerator.current_accelerator()) else "cpu"
@@ -772,6 +775,79 @@ def forward(self, tangents_0):
         self.assertEqual(len(codes), 1)
         self.assertEqual(result, fn(c))
 
+    @requires_cuda_and_triton
+    @torch._inductor.config.patch(
+        {
+            "triton.cudagraphs": True,
+            "triton.cudagraph_trees": True,
+            "triton.cudagraph_or_error": True,
+            "graph_partition": False,
+        }
+    )
+    def test_repeated_blocks_cudagraph_output_traces(self):
+        @torch.compiler.nested_compile_region(
+            options=get_invoke_subgraph_compile_options()
+        )
+        def region(a, b):
+            return a * b + 1
+
+        def fn(x, y):
+            return region(region(x.sin(), y).sin(), y).sin()
+
+        compiled = torch.compile(
+            fn,
+            backend=aot_eager_regional_inductor(on_invoke_subgraph=True),
+            fullgraph=True,
+        )
+        # Capture after warmup requires one stack trace per retained output.
+        for _ in range(2):
+            torch.compiler.cudagraph_mark_step_begin()
+            x = torch.randn(10, device="cuda", requires_grad=True)
+            y = torch.randn(10, device="cuda", requires_grad=True)
+            actual = compiled(x, y)
+            expected = fn(x, y)
+            self.assertEqual(actual, expected)
+            self.assertEqual(
+                torch.autograd.grad(actual.sum(), (x, y)),
+                torch.autograd.grad(expected.sum(), (x, y)),
+            )
+
+    @torch._dynamo.config.patch(
+        trace_autograd_ops=True, inline_single_use_invoke_subgraph=False
+    )
+    def test_saved_output_as_tangent(self):
+        from dataclasses import replace
+
+        options = get_invoke_subgraph_compile_options()
+        backward_inputs = []
+
+        def compile_bw(gm, inputs):
+            if len(gm.graph.find_nodes(op="placeholder")) == 2:
+                backward_inputs.append(tuple(inputs))
+            return options.bw_compiler(gm, inputs)
+
+        @torch.compiler.nested_compile_region(
+            options=replace(options, bw_compiler=compile_bw)
+        )
+        def region(x):
+            return x.exp()
+
+        def fn(x):
+            y = region(x)
+            # The same node fills two distinct slots of the backward region.
+            return torch.autograd.grad(y, x, grad_outputs=y)[0]
+
+        compiled = torch.compile(
+            fn,
+            backend=aot_eager_regional_inductor(on_invoke_subgraph=True),
+            fullgraph=True,
+        )
+        x = torch.rand(5, 7, requires_grad=True)
+        self.assertEqual(compiled(x), fn(x))
+        self.assertEqual(len(backward_inputs), 1)
+        saved, tangent = backward_inputs[0]
+        self.assertIs(saved, tangent)
+
     @parametrize("serialize", [False])
     def test_repeated_blocks(self, serialize):
         nested_config = get_invoke_subgraph_compile_options()
@@ -818,6 +894,9 @@ def forward(self, tangents_0):
             self.assertEqual(result, mod(x, y))
 
             self.assertEqual(len(captured_gms), 2)
+            for gm in inner_captured_gms:
+                out = gm.graph.output_node()
+                self.assertEqual(len(out.meta["output_stack_traces"]), len(out.args[0]))
             # inductor compiled forward graph
             self.assertExpectedInline(
                 inner_captured_gms[0].code.strip(),
