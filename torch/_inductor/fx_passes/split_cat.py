@@ -1113,10 +1113,14 @@ class SplitCatSimplifier:
                         dim=cat_dim,
                     )
                     counters[backend]["scmerge_cat_added"] += 1
+                    new_cat_allocates = True
                 else:
                     new_cat_node = user_inputs_new_transformed[-1]
                     new_cat_node.meta["example_value"] = (
                         user_inputs_new_transformed_meta[-1]
+                    )
+                    new_cat_allocates = new_cat_node.op == "call_function" and (
+                        new_cat_node.target in (torch.cat, torch.stack)
                     )
 
             if (
@@ -1133,6 +1137,19 @@ class SplitCatSimplifier:
                         new_cat_node_meta,
                         cat_dim,
                         cat_dim + 1,
+                    )
+            # cat/stack always allocate fresh storage, so the replacement must not
+            # alias its input; pre-grad passes must be safe w.r.t. aliasing and mutation.
+            if not new_cat_allocates:
+                with graph.inserting_after(new_cat_node):
+                    new_cat_node_meta = new_cat_node.meta["example_value"]
+                    new_cat_node = graph.call_function(
+                        torch.clone,
+                        args=(new_cat_node,),
+                        kwargs={"memory_format": torch.contiguous_format},
+                    )
+                    new_cat_node.meta["example_value"] = new_cat_node_meta.clone(
+                        memory_format=torch.contiguous_format
                     )
             user_node.replace_all_uses_with(new_cat_node)
             new_cats.append(new_cat_node)
