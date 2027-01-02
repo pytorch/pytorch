@@ -184,12 +184,12 @@ jobs:
           # no Bash tool there is no subprocess to scrub.
           CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "0"
           NODE_VERSION: "24"
-        uses: anthropics/claude-code-action/base-action@9ca9355b36297178e28d37c799d1c9c8a28e6507 # Claude Code 2.1.280
+        uses: anthropics/claude-code-action/base-action@92108e372b32161ccd627db3f850fe4b36e58a10 # Claude Code 2.1.354
         with:
           use_bedrock: "true"
           prompt_file: trusted/scripts/cherry_pick_review/prompt.md
           claude_args: |
-            --model global.anthropic.claude-opus-5-5
+            --model global.anthropic.claude-opus-5-6
             --effort high
             --allowedTools "Read(//tmp/cp-review/**),Grep(//tmp/cp-review/**),Glob(//tmp/cp-review/**)"
             --disallowedTools "Bash,Agent,Write,Edit,MultiEdit,NotebookEdit,WebFetch,WebSearch,Read(//proc/**),Read(~/.aws/**),ScheduleWakeup"
