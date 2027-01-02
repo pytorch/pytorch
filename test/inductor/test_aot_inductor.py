@@ -8037,6 +8037,40 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
         self.assertTrue(result[0].data_ptr() != result[3].data_ptr())
 
     @patch.dict(os.environ, {"AOTI_RUNTIME_CHECK_INPUTS": "1"})
+    def test_runtime_checks_as_strided_storage_offset(self):
+        # Export bakes an as_strided's explicit storage offset into the graph,
+        # which reads the right elements only at the input's exported storage
+        # offset: the input checks refuse another one.
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return torch.as_strided(x, (4,), (1,), 12) + 1
+
+        base = torch.arange(32, dtype=torch.float32, device=self.device)
+        model = Model()
+        with torch.no_grad():
+            package_path = AOTIRunnerUtil.compile(model, (base[7:27],))
+        compiled = torch._inductor.aoti_load_package(package_path)
+        self.assertEqual(compiled(base[7:27]), model(base[7:27]))
+        with self.assertRaisesRegex(Exception, "unmatched storage offset"):
+            compiled(base[3:23])
+
+    def test_as_strided_storage_offset_from_input(self):
+        # An offset computed from the input's own storage offset is right at
+        # any storage offset the input is passed at.
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return torch.as_strided(x, (4,), (1,), x.storage_offset() + 3) + 1
+
+        base = torch.arange(32, dtype=torch.float32, device=self.device)
+        model = Model()
+        with torch.no_grad():
+            package_path = AOTIRunnerUtil.compile(model, (base[7:27],))
+        compiled = torch._inductor.aoti_load_package(package_path)
+        for offset in (0, 3, 7):
+            x = base[offset : offset + 20]
+            self.assertEqual(compiled(x), model(x))
+
+    @patch.dict(os.environ, {"AOTI_RUNTIME_CHECK_INPUTS": "1"})
     def test_runtime_checks_shape_failed(self):
         class Model(torch.nn.Module):
             def __init__(self) -> None:

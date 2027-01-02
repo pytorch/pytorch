@@ -2080,6 +2080,7 @@ def as_strided(
             storage_offset
             - V.graph.graph_input_storage_offsets.get(storage_data.get_name(), 0)
         )
+        V.graph.inputs_with_rebased_as_strided_offset.add(storage_data.get_name())
         if torch.version.hip is not None and not V.graph.sizevars.statically_known_geq(
             storage_offset, 0
         ):
