@@ -10214,11 +10214,7 @@ class TritonScheduling(SIMDScheduling):
         # (keyed on the exact string) hits at wrapper time instead of compiling the
         # kernel twice and overwriting the same cache file.
         src_code = "\n" + textwrap.dedent(src_code).strip() + "\n"
-        optional = (
-            config.triton.autotune_tensor_descriptor != "off"
-            and isinstance(kernel, SIMDKernel)
-            and kernel.optional
-        )
+        optional = isinstance(kernel, SIMDKernel) and kernel.optional
         if (
             not kernel.compile_on_first_launch
             and (optional or not wrapper.defines_triton_kernels_as_code())
@@ -10558,6 +10554,15 @@ class TritonScheduling(SIMDScheduling):
             "override_cooperative_reduction"
         )
         if optional_persistent:
+            # HIP can report zero occupancy for the persistent variant. Keep
+            # the non-persistent alternative available if that happens.
+            if (
+                torch.version.hip
+                and kernel.cooperative_reduction
+                and config.triton.multi_kernel == 1
+                and not (config.cpp_wrapper or config.fx_wrapper)
+            ):
+                kernel.optional = True
             kernels.append(
                 self.kernel_type(
                     *kernel_args,
