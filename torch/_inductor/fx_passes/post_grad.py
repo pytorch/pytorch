@@ -2968,6 +2968,13 @@ def is_valid_addmm_fusion(match):
     if inp_dtype != mat1.meta["val"].dtype or inp_dtype != mat2.meta["val"].dtype:
         return False
 
+    # Fusing mm into addmm elides the low-precision rounding of the mm output.
+    if config.emulate_precision_casts and inp_dtype in (
+        torch.bfloat16,
+        torch.float16,
+    ):
+        return False
+
     return not should_prefer_unfused_addmm(match)
 
 

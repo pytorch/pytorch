@@ -23306,6 +23306,75 @@ if RUN_GPU and GPU_TYPE == "cuda":
     )
 
 
+if RUN_CPU or (RUN_GPU and GPU_TYPE == "cuda"):
+
+    class AddmmPrecisionCastFusionTest(TorchTestCase):
+        def setUp(self):
+            super().setUp()
+            torch._dynamo.reset()
+            self.addCleanup(torch._dynamo.reset)
+            stack = contextlib.ExitStack()
+            self.addCleanup(stack.close)
+            stack.enter_context(maybe_fresh_cache())
+            stack.enter_context(config.patch(force_disable_caches=True))
+
+        def _mm_plus_mm_inputs(self, device, dtype):
+            # Each 32-element dot product is exact in fp32 but rounds in dtype:
+            # fp16: 65487 -> 65472 (error 15); bf16: 65400 -> 65280 (error 120).
+            large, small = (
+                (2048.0, 1999.0) if dtype == torch.float16 else (2048.0, 1912.0)
+            )
+            a = torch.ones(32, 32, device=device, dtype=dtype)
+            b = torch.full((32, 32), large, device=device, dtype=dtype)
+            b[-1, :] = small
+            return a, b, a, -b
+
+        @dtypes(torch.bfloat16, torch.float16)
+        def test_mm_plus_mm_emulate_precision_casts(self, device, dtype):
+            from torch._dynamo.utils import counters
+
+            def fn(a, b, c, d):
+                return torch.mm(a, b) + torch.mm(c, d)
+
+            args = self._mm_plus_mm_inputs(device, dtype)
+            expected = fn(*args)
+            self.assertEqual(expected, torch.zeros_like(expected), atol=0, rtol=0)
+            swapped_args = (args[2], args[3], args[0], args[1])
+            self.assertEqual(fn(*swapped_args), expected, atol=0, rtol=0)
+
+            with config.patch(emulate_precision_casts=True):
+                counters.clear()
+                compiled = torch.compile(fn, fullgraph=True)
+                self.assertEqual(compiled(*args), expected, atol=0, rtol=0)
+                self.assertEqual(compiled(*swapped_args), expected, atol=0, rtol=0)
+                # Both mm nodes must stay separate instead of fusing into addmm.
+                self.assertEqual(counters["inductor"]["pattern_matcher_count"], 0)
+
+        @dtypes(torch.bfloat16, torch.float16)
+        def test_mm_plus_mm_fuses_without_emulate_precision_casts(
+            self, device, dtype
+        ):
+            from torch._dynamo.utils import counters
+
+            def fn(a, b, c, d):
+                return torch.mm(a, b) + torch.mm(c, d)
+
+            args = self._mm_plus_mm_inputs(device, dtype)
+            with config.patch(emulate_precision_casts=False):
+                counters.clear()
+                torch.compile(fn, fullgraph=True)(*args)
+                self.assertEqual(counters["inductor"]["pattern_matcher_count"], 1)
+
+    instantiate_device_type_tests(
+        AddmmPrecisionCastFusionTest,
+        globals(),
+        only_for=(
+            (("cpu",) if RUN_CPU else ())
+            + ((GPU_TYPE,) if RUN_GPU and GPU_TYPE == "cuda" else ())
+        ),
+    )
+
+
 if RUN_CPU:
 
     class SweepInputsCpuTest(SweepInputs2, TestCase):
