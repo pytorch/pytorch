@@ -409,10 +409,9 @@ class InputObserverInfo:
     def add_outputs(self, res: torch.Tensor | tuple[torch.Tensor, ...], latency: float):
         """Stores outputs. They are deepcopied."""
         flat_res, spec = torch.utils._pytree.tree_flatten(res)
+        cloned_outputs = [(None if t is None else t.clone().detach()) for t in flat_res]
         self.outputs_specs.append(spec)
-        self.flat_outputs.append(
-            [(None if t is None else t.clone().detach()) for t in flat_res]
-        )
+        self.flat_outputs.append(cloned_outputs)
         self.latencies.append(latency)
 
     def align_inputs_none_values(self):
@@ -924,13 +923,19 @@ class InputObserver:
         if self.info is None:
             raise AssertionError("info cannot be None")
         n_stored = len(self.info)
-        if n_stored < _store_n_calls:
-            self.info.add_inputs(args, kwargs)
+        if n_stored >= _store_n_calls:
+            return _captured_method(*args, **kwargs)
+        prev_best_candidate = self.info._best_candidate
+        self.info.add_inputs(args, kwargs)
         begin = time.perf_counter()
-        res = _captured_method(*args, **kwargs)
-        duration = time.perf_counter() - begin
-        if n_stored < _store_n_calls:
+        try:
+            res = _captured_method(*args, **kwargs)
+            duration = time.perf_counter() - begin
             self.info.add_outputs(res, latency=duration)
+        except BaseException:
+            self.info.inputs.pop()
+            self.info._best_candidate = prev_best_candidate
+            raise
         return res
 
     def num_obs(self) -> int:

@@ -1160,6 +1160,120 @@ class TestInputObserver(common_utils.TestCase):
         self.assertIsInstance(args, tuple)
         self.assertEqual(len(args), 3)
 
+    def test_failed_forward_does_not_misalign_io(self):
+        class Flaky(torch.nn.Module):
+            def forward(self, x):
+                if x.sum().item() < 0:
+                    raise RuntimeError("boom")
+                return x + 10.0
+
+        model = Flaky()
+        observer = InputObserver()
+        with observer(model):
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                model(torch.tensor([-1.0]))
+            model(torch.tensor([1.0]))
+
+        self.assertEqual(observer.num_obs(), 1)
+        self.assertEqual(len(observer.info.flat_outputs), 1)
+        self.assertEqual(len(observer.info.outputs_specs), 1)
+        self.assertEqual(len(observer.info.latencies), 1)
+        torch.testing.assert_close(observer.info.inputs[0].args[0], torch.tensor([1.0]))
+        torch.testing.assert_close(
+            observer.info.flat_outputs[0][0], torch.tensor([11.0])
+        )
+        torch.testing.assert_close(observer.infer_arguments()[0], torch.tensor([1.0]))
+
+    def test_failed_forward_restores_best_candidate(self):
+        class Model(torch.nn.Module):
+            def forward(self, x, extra=None):
+                if extra is not None:
+                    raise RuntimeError("extra failed")
+                return x + 1.0
+
+        model = Model()
+        observer = InputObserver()
+        with observer(model):
+            model(torch.tensor([1.0]))
+            with self.assertRaisesRegex(RuntimeError, "extra failed"):
+                model(torch.tensor([-1.0]), extra=torch.tensor([2.0]))
+            model(torch.tensor([3.0]))
+
+        self.assertEqual(observer.num_obs(), 2)
+        self.assertEqual(len(observer.info.flat_outputs), 2)
+        self.assertEqual(len(observer.info.outputs_specs), 2)
+        self.assertEqual(len(observer.info.latencies), 2)
+        self.assertEqual(observer.info._best_candidate.kwargs, {})
+        torch.testing.assert_close(observer.infer_arguments()[0], torch.tensor([1.0]))
+        torch.testing.assert_close(
+            observer.info.flat_outputs[0][0], torch.tensor([2.0])
+        )
+        torch.testing.assert_close(
+            observer.info.flat_outputs[1][0], torch.tensor([4.0])
+        )
+
+    def test_failed_forward_does_not_consume_store_n_calls(self):
+        class Flaky(torch.nn.Module):
+            def forward(self, x):
+                if x.sum().item() < 0:
+                    raise RuntimeError("boom")
+                return x * 2.0
+
+        model = Flaky()
+        observer = InputObserver()
+        with observer(model, store_n_calls=1):
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                model(torch.tensor([-1.0]))
+            model(torch.tensor([4.0]))
+
+        self.assertEqual(observer.num_obs(), 1)
+        self.assertEqual(len(observer.info.flat_outputs), 1)
+        torch.testing.assert_close(observer.info.inputs[0].args[0], torch.tensor([4.0]))
+        torch.testing.assert_close(
+            observer.info.flat_outputs[0][0], torch.tensor([8.0])
+        )
+
+    def test_inplace_input_mutation_records_original_input(self):
+        class InPlaceModel(torch.nn.Module):
+            def forward(self, x):
+                x.add_(10.0)
+                return x * 2.0
+
+        model = InPlaceModel()
+        observer = InputObserver()
+        with observer(model):
+            model(torch.tensor([1.0]))
+
+        self.assertEqual(observer.num_obs(), 1)
+        torch.testing.assert_close(observer.info.inputs[0].args[0], torch.tensor([1.0]))
+        torch.testing.assert_close(
+            observer.info.flat_outputs[0][0], torch.tensor([22.0])
+        )
+
+    def test_add_outputs_error_rolls_back_inputs_and_outputs(self):
+        class MixedOutputModel(torch.nn.Module):
+            def forward(self, x, bad=False):
+                if bad:
+                    return (x + 1.0, "not-a-tensor")
+                return x + 1.0
+
+        model = MixedOutputModel()
+        observer = InputObserver()
+        with observer(model):
+            with self.assertRaises(AttributeError):
+                model(torch.tensor([-1.0]), bad=True)
+            model(torch.tensor([5.0]))
+
+        self.assertEqual(observer.num_obs(), 1)
+        self.assertEqual(len(observer.info.outputs_specs), 1)
+        self.assertEqual(len(observer.info.flat_outputs), 1)
+        self.assertEqual(len(observer.info.latencies), 1)
+        self.assertEqual(observer.info._best_candidate.cst_kwargs, {})
+        torch.testing.assert_close(observer.info.inputs[0].args[0], torch.tensor([5.0]))
+        torch.testing.assert_close(
+            observer.info.flat_outputs[0][0], torch.tensor([6.0])
+        )
+
 
 if __name__ == "__main__":
     common_utils.run_tests()
