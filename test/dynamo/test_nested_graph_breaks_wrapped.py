@@ -76,6 +76,7 @@ try:
         test_repros_classes,
         test_repros_containers,
         test_repros_dynamic_shapes,
+        test_repros_eval_frame,
         test_repros_models,
         test_repros_mutation,
         test_repros_nn_module,
@@ -154,6 +155,7 @@ except ImportError:
     import test_repros_classes
     import test_repros_containers
     import test_repros_dynamic_shapes
+    import test_repros_eval_frame
     import test_repros_models
     import test_repros_mutation
     import test_repros_nn_module
@@ -264,6 +266,7 @@ tests = [
     test_repros_weakref.ReproWeakrefTests,
     test_repros_nn_module.ReproNNModuleTests,
     test_repros_containers.ReproContainerTests,
+    test_repros_eval_frame.ReproEvalFrameTests,
     test_sets.SetTracingTests,
     test_subgraphs.SubGraphTests,
 ]
