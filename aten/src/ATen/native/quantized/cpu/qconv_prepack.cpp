@@ -413,7 +413,6 @@ c10::intrusive_ptr<ConvPackedParamsBase<kSpatialDim>> PackedConvWeightsOnednn<
   op_attr.set_zero_points_mask(DNNL_ARG_SRC, /* zero_points_mask= */0);
   at::Tensor weight_copy;
   at::native::mkldnn::MkldnnMemory::desc w_desc;
-  dnnl::memory::dims dims_iohw, dims_giohw;
   dnnl::memory::format_tag w_tag = dnnl::memory::format_tag::any;
   const bool with_groups = groups > 1;
   if (transpose) {
@@ -423,14 +422,9 @@ c10::intrusive_ptr<ConvPackedParamsBase<kSpatialDim>> PackedConvWeightsOnednn<
         strides, padding_l, padding_r, dilates, groups,
         dnnl::algorithm::deconvolution_direct, dnnl::prop_kind::forward_inference,
         dnnl::memory::dims(), op_attr);
-    // convolution_transpose_forward::expected_weights_desc() gives format [i, o, ...],
-    // but ONEDNN requires [o, i, ...] for computation
-    dims_iohw = w_desc.get_dims();
-    dims_giohw = with_groups ? at::native::mkldnn::utils::group_dims(dims_iohw, groups) : dims_iohw;
-    std::vector<int64_t> perms(dims_giohw.size(), 0); // for permutation of weight
-    std::iota(perms.begin(), perms.end(), 0);
-    std::swap(perms[with_groups], perms[with_groups + 1]);
-    weight_copy = weight.reshape(dims_giohw).permute(c10::IntArrayRef(perms)).clone();
+    // weight is [i, o/g, ...] but ONEDNN requires plain [g, o/g, i/g, ...] for computation
+    auto dims_giohw = at::native::mkldnn::utils::group_dims(weight.sizes().vec(), groups);
+    weight_copy = weight.reshape(dims_giohw).transpose(1, 2).contiguous();
   } else {
     w_desc = at::native::mkldnn::convolution_forward_expected_weights_desc(
         dims, dnnl::memory::data_type::s8,
