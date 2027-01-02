@@ -309,6 +309,35 @@ class AutogradCompilerInstance:
         # that tracing is happening, which is needed to prevent hashing symints
         self.stack.enter_context(enable_python_dispatcher())
 
+        self._bind_fake_inputs(inputs, args_proxy, inputs_origins)
+        sym_sizes = self._bind_sizes(sizes, sizes_origins)
+        self._bind_scalars(scalars, scalars_origins)
+
+        # TODO(jansel): are all these modes needed?
+        self.stack.enter_context(self.fake_tensor_mode)
+        self.stack.enter_context(self.proxy_mode)
+        self.stack.enter_context(disable_autocast_cache())
+        # Needed to make sure we don't accidentally specialize any symbols
+        if self.fake_tensor_mode.shape_env is None:
+            raise AssertionError("fake_tensor_mode.shape_env must not be None")
+        env = self.fake_tensor_mode.shape_env
+        self.stack.enter_context(
+            torch.fx.experimental.symbolic_shapes._suppress_guards(env)
+        )
+        # pyrefly: ignore [bad-return]
+        return (
+            str(CompileContext.current_compile_id()),
+            inputs,
+            sym_sizes,
+            scalars,  # type: ignore[return-value]
+        )
+
+    def _bind_fake_inputs(
+        self,
+        inputs: list[torch.Tensor],
+        args_proxy: "Proxy",
+        inputs_origins: list[tuple[int, str]],
+    ) -> None:
         # tensor inputs to fake tensors
         x = inputs[0]  # mypy will complain about unbound x
         try:
@@ -320,6 +349,9 @@ class AutogradCompilerInstance:
             ) from e
         self.bind_objects_to_proxies(inputs, args_proxy, inputs_origins)
 
+    def _bind_sizes(
+        self, sizes: list[int], sizes_origins: list[tuple[int, str]]
+    ) -> list[IntLikeType]:
         # size inputs to symints
         sym_sizes = [
             self.shape_env.create_unspecified_symint_and_symbol(
@@ -343,8 +375,14 @@ class AutogradCompilerInstance:
             )
             if not isinstance(symint, int):
                 self.symnode_proxy_lookup[symint.node] = proxies[i]
-        proxies = self.bind_objects_to_proxies(sym_sizes, proxies, sizes_origins)
+        self.bind_objects_to_proxies(sym_sizes, proxies, sizes_origins)
+        return sym_sizes
 
+    def _bind_scalars(
+        self,
+        scalars: list[IntLikeType | FloatLikeType],
+        scalars_origins: list[tuple[int, str]],
+    ) -> None:
         for idx, val in enumerate(scalars):
             source = self.source("scalars", idx)
             if isinstance(val, int):
@@ -368,25 +406,6 @@ class AutogradCompilerInstance:
         self.bind_objects_to_proxies(scalars, self.scalars_proxy, scalars_origins)
         for i, symval in enumerate(scalars):
             self.symnode_proxy_lookup[symval.node] = self.scalars_proxy[i]  # type: ignore[union-attr]
-
-        # TODO(jansel): are all these modes needed?
-        self.stack.enter_context(self.fake_tensor_mode)
-        self.stack.enter_context(self.proxy_mode)
-        self.stack.enter_context(disable_autocast_cache())
-        # Needed to make sure we don't accidentally specialize any symbols
-        if self.fake_tensor_mode.shape_env is None:
-            raise AssertionError("fake_tensor_mode.shape_env must not be None")
-        env = self.fake_tensor_mode.shape_env
-        self.stack.enter_context(
-            torch.fx.experimental.symbolic_shapes._suppress_guards(env)
-        )
-        # pyrefly: ignore [bad-return]
-        return (
-            str(CompileContext.current_compile_id()),
-            inputs,
-            sym_sizes,
-            scalars,  # type: ignore[return-value]
-        )
 
     def log_compile_reasons(
         self,
@@ -1069,6 +1088,24 @@ class AutogradCompilerInstance:
     def create_graph_module(self, id: str) -> GraphModule:
         return GraphModule(self.fx_tracer.root, self.fx_tracer.graph, id)
 
+    def _create_and_log_graph_module(self) -> GraphModule:
+        graph = self.create_graph_module(f"CompiledAutograd{self.id}")
+        set_locals_to_steal(graph, ["inputs"])
+        lazy_graph_code = lazy_format_graph_code(
+            "Compiled autograd graph",
+            graph,
+            include_device=True,
+            include_stride=True,
+            colored=True,
+        )
+        compiled_autograd_log.info("%s", lazy_graph_code)
+        verbose_log.debug("%s", lazy_graph_code)
+        trace_structured(
+            "compiled_autograd_graph",
+            payload_fn=lambda: graph.print_readable(print_output=False),
+        )
+        return graph
+
     def end_capture(self, outputs: Any) -> tuple[Callable[..., Any], Any]:
         self.fx_tracer.create_proxy(
             "call_function",
@@ -1095,57 +1132,8 @@ class AutogradCompilerInstance:
                 if field in node.meta:
                     del node.meta[field]
 
-        trace_structured(
-            "artifact",
-            metadata_fn=lambda: {
-                "name": "compiled_autograd_graph_pre_reordering",
-                "encoding": "string",
-            },
-            payload_fn=lambda: GraphModule(
-                self.fx_tracer.root,
-                self.fx_tracer.graph,
-                f"CompiledAutograd{self.id}PreReordering",
-            ).print_readable(print_output=False),
-        )
-        self.delay_unpack_hook_nodes()
-        self.reorder_tensor_pre_hook_nodes()
-        self.reorder_pre_hook_nodes_to_schedule_asap()
-        self.reorder_accumulate_grad_nodes()
-        self.reorder_pre_hook_nodes_to_mimic_eager()
-        self.reorder_post_acc_grad_hook_nodes()
-        self.reorder_post_hook_nodes()
-        # TODO(yf225): work around: remove dead codes like `sym_size` and `sym_numel` which are not used downstream. e.g.
-        # ```
-        # sym_numel_default = torch.ops.aten.sym_numel.default(sum_109);  sum_109 = None
-        # eq_115 = 16 == sym_numel_default;  sym_numel_default = eq_115 = None
-        # sym_size_int_39 = torch.ops.aten.sym_size.int(getitem_112, 1);  getitem_112 = None
-        # eq_116 = 16 == sym_size_int_39;  eq_116 = None
-        # eq_117 = 16 == sym_size_int_39;  sym_size_int_39 = eq_117 = None
-        # ```
-        # Proper fix is Richard's Python compiled autograd effort which will avoid calling make_fx and
-        # should prevent these ops from going into the CA graph.
-        self.dce()
-        if self.nan_checker:
-            self.nan_checker.prep_with_graph(self.fx_tracer.graph)
-
-        # keep only sizes that are actually used in the graph
-        used_sizes_idx = self.remove_unused_sizes()
-
-        graph = self.create_graph_module(f"CompiledAutograd{self.id}")
-        set_locals_to_steal(graph, ["inputs"])
-        lazy_graph_code = lazy_format_graph_code(
-            "Compiled autograd graph",
-            graph,
-            include_device=True,
-            include_stride=True,
-            colored=True,
-        )
-        compiled_autograd_log.info("%s", lazy_graph_code)
-        verbose_log.debug("%s", lazy_graph_code)
-        trace_structured(
-            "compiled_autograd_graph",
-            payload_fn=lambda: graph.print_readable(print_output=False),
-        )
+        used_sizes_idx = self._reorder_and_prune_graph()
+        graph = self._create_and_log_graph_module()
 
         def runtime_wrapper(
             compiled_fn: Callable[..., Any],
@@ -1194,6 +1182,45 @@ class AutogradCompilerInstance:
         )
         self.compile_context.__exit__(None, None, None)
         return runtime_wrapper, self.compiler_fn(graph)
+
+    def _reorder_and_prune_graph(self) -> set[int]:
+        """Runs the graph passes; returns the indices of the sizes the graph still uses."""
+        trace_structured(
+            "artifact",
+            metadata_fn=lambda: {
+                "name": "compiled_autograd_graph_pre_reordering",
+                "encoding": "string",
+            },
+            payload_fn=lambda: GraphModule(
+                self.fx_tracer.root,
+                self.fx_tracer.graph,
+                f"CompiledAutograd{self.id}PreReordering",
+            ).print_readable(print_output=False),
+        )
+        self.delay_unpack_hook_nodes()
+        self.reorder_tensor_pre_hook_nodes()
+        self.reorder_pre_hook_nodes_to_schedule_asap()
+        self.reorder_accumulate_grad_nodes()
+        self.reorder_pre_hook_nodes_to_mimic_eager()
+        self.reorder_post_acc_grad_hook_nodes()
+        self.reorder_post_hook_nodes()
+        # TODO(yf225): work around: remove dead codes like `sym_size` and `sym_numel` which are not used downstream. e.g.
+        # ```
+        # sym_numel_default = torch.ops.aten.sym_numel.default(sum_109);  sum_109 = None
+        # eq_115 = 16 == sym_numel_default;  sym_numel_default = eq_115 = None
+        # sym_size_int_39 = torch.ops.aten.sym_size.int(getitem_112, 1);  getitem_112 = None
+        # eq_116 = 16 == sym_size_int_39;  eq_116 = None
+        # eq_117 = 16 == sym_size_int_39;  sym_size_int_39 = eq_117 = None
+        # ```
+        # Proper fix is Richard's Python compiled autograd effort which will avoid calling make_fx and
+        # should prevent these ops from going into the CA graph.
+        self.dce()
+        if self.nan_checker:
+            self.nan_checker.prep_with_graph(self.fx_tracer.graph)
+
+        # keep only sizes that are actually used in the graph
+        used_sizes_idx = self.remove_unused_sizes()
+        return used_sizes_idx
 
     @staticmethod
     def get_all_nodes(args: Sequence[Argument]) -> list[torch.fx.Node]:
