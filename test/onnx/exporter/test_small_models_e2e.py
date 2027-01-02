@@ -1444,6 +1444,18 @@ class DynamoExporterNewOpsetsTest(common_utils.TestCase, _WithExport):
 
         onnx_testing.assert_onnx_program(onnx_program)
 
+    def test_attention_opset_23_with_gqa_and_equal_heads(self):
+        class Model(torch.nn.Module):
+            def forward(self, q, k, v):
+                return torch.nn.functional.scaled_dot_product_attention(
+                    q, k, v, enable_gqa=True
+                )
+
+        args = (torch.randn(1, 2, 3, 4), torch.randn(1, 2, 5, 4), torch.randn(1, 2, 5, 3))
+        program = self.export(Model(), args, opset_version=23)
+        self.assertEqual(["Attention"], [n.op_type for n in program.model.graph])
+        onnx_testing.assert_onnx_program(program)
+
     def test_enable_gqa_in_attention_23_with_dropout(self):
         class Model(torch.nn.Module):
             def forward(self, q, k, v):
