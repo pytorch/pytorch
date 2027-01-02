@@ -222,8 +222,15 @@ def _aoti_compile_and_package_inner(
                 if isinstance(file, str) and os.path.splitext(file)[1] == ".cpp"
             ]
         package_path = path[0] + ".pt2"
+        # This default path is in Inductor's cache, where concurrent compiles of
+        # the same model write the same name: publish the package atomically.
+        from .codecache import publish_atomically
 
-    res = package_aoti(package_path, aoti_files)
+        with publish_atomically(package_path) as tmp_path:
+            package_aoti(tmp_path, aoti_files)
+        res = package_path
+    else:
+        res = package_aoti(package_path, aoti_files)
     if res != package_path:
         raise AssertionError(
             f"expected res == package_path, got {res} != {package_path}"

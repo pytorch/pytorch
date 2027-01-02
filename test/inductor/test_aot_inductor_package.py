@@ -1,4 +1,5 @@
 # Owner(s): ["module: inductor"]
+import contextlib
 import copy
 import dataclasses
 import functools
@@ -10,16 +11,19 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
+from unittest import mock
 
 from parameterized import parameterized_class
 
 import torch
 import torch._inductor.config
 from torch._inductor.codecache import get_kernel_bin_format, WritableTempFile
+from torch._inductor.cpp_builder import CppBuilder
 from torch._inductor.package import load_package, package_aoti
 from torch._inductor.test_case import TestCase
 from torch._inductor.utils import fresh_cache
@@ -29,6 +33,7 @@ from torch.export.pt2_archive._package import (
     AOTICompiledModel,
     load_pt2,
     load_weights_to_pt2_contents,
+    PT2ArchiveWriter,
 )
 from torch.testing._internal.common_cuda import requires_triton_ptxas_compat
 from torch.testing._internal.common_utils import (
@@ -1453,6 +1458,96 @@ print(json.dumps([before, loaded, sorted(os.listdir(root))]))
         pt2_contents = load_pt2(package_path, load_weights_from_disk=True)
         loaded1 = pt2_contents.aoti_runners["model"]
         self.assertEqual(loaded1(x), bar1(x))
+
+    @contextlib.contextmanager
+    def concurrent_compile(self, compile_fn, obj, name, pause_after):
+        """Runs ``compile_fn`` in another thread and pauses it right after the
+        first call of ``obj.name`` for which ``pause_after(*args)`` holds; the
+        ``with`` block runs while it is paused, as another compile would."""
+        paused, resume = threading.Event(), threading.Event()
+        orig = getattr(obj, name)
+        errors = []
+
+        def hooked(*args, **kwargs):
+            out = orig(*args, **kwargs)
+            if (
+                threading.current_thread() is thread
+                and not paused.is_set()
+                and pause_after(*args)
+            ):
+                paused.set()
+                resume.wait()
+            return out
+
+        def run():
+            try:
+                compile_fn()
+            except BaseException as e:
+                errors.append(e)
+
+        thread = threading.Thread(target=run)
+        with mock.patch.object(obj, name, hooked):
+            thread.start()
+            try:
+                while not paused.wait(1) and thread.is_alive():
+                    pass
+                self.assertTrue(paused.is_set(), f"never paused: {errors}")
+                yield
+            finally:
+                resume.set()
+                thread.join()
+        if errors:
+            raise errors[0]
+
+    @skipif(lambda device, package_cpp_only: package_cpp_only, "builds no library")
+    def test_concurrent_compile_keeps_published_library(self):
+        # Compiles of one model publish the same library path, and the first
+        # packages its files after releasing the compile lock. A second compile
+        # links the library, then appends its mmap'd weights: the first must not
+        # package the library in between.
+        model = torch.nn.Linear(16, 8).to(self.device)
+        x = torch.randn(4, 16, device=self.device)
+        ep = torch.export.export(model, (x,))
+        options = {
+            "aot_inductor.package": True,
+            "aot_inductor.force_mmap_weights": True,
+        }
+        files = torch._inductor.aot_compile(ep.module(), (x,), options=options)
+
+        with (
+            self.concurrent_compile(
+                lambda: torch._inductor.aot_compile(ep.module(), (x,), options=options),
+                CppBuilder,
+                "build",
+                lambda builder: builder.get_target_file_path().endswith(".so"),
+            ),
+            WritableTempFile(suffix=".pt2") as f,
+        ):
+            compiled = load_package(package_aoti(f.name, files))
+            with torch.no_grad():
+                self.assertEqual(compiled(x), model(x))
+
+    @skipif(lambda device, package_cpp_only: package_cpp_only, "does not load")
+    def test_concurrent_compile_keeps_default_package(self):
+        # Without a package_path the package goes to a path in Inductor's cache,
+        # which a second compile of the same model writes too.
+        model = torch.nn.Linear(16, 8).to(self.device)
+        x = torch.randn(4, 16, device=self.device)
+        ep = torch.export.export(model, (x,))
+        path = torch._inductor.aoti_compile_and_package(ep)
+
+        with self.concurrent_compile(
+            lambda: torch._inductor.aoti_compile_and_package(ep),
+            PT2ArchiveWriter,
+            "__init__",
+            lambda writer, archive: str(archive).endswith(".pt2"),
+        ):
+            compiled = load_package(path)
+            with torch.no_grad():
+                self.assertEqual(compiled(x), model(x))
+        # The archive is named after the package's own file name.
+        with zipfile.ZipFile(path) as z:
+            self.assertEqual({n.split("/")[0] for n in z.namelist()}, {Path(path).stem})
 
     def test_loading_wrong_model(self):
         class Model(torch.nn.Module):
