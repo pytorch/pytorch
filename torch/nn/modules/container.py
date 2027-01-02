@@ -229,12 +229,14 @@ class Sequential(Module):
                 f"Non-positive multiplication factor {other} for {type(self)}"
             )
         else:
-            len_original = len(self)
+            # Snapshot the modules: keys are not always "0".."n-1" (e.g. built
+            # from an OrderedDict), so they can't be looked up by index.
+            modules = list(self._modules.values())
             offset = len(self)
             for _ in range(other - 1):
-                for i in range(len_original):
-                    self.add_module(str(i + offset), self._modules[str(i)])
-                offset += len_original
+                for module in modules:
+                    self.add_module(str(offset), module)
+                    offset += 1
             return self
 
     @_copy_to_script_wrapper
