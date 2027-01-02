@@ -1835,7 +1835,7 @@ class TestNestedTensorDeviceType(NestedTensorTestCase):
         out = nt1 - nt2
         self.assertEqual(ref, out)
 
-    @onlyCUDA
+    @onlyAccelerator
     @dtypes(torch.float, torch.float16)
     @torch.inference_mode()
     @parametrize("embedding_dim", [8, 128, 256, 384])
@@ -2347,7 +2347,7 @@ class TestNestedTensorDeviceType(NestedTensorTestCase):
         else:
             self.assertEqual(actual, expect)
 
-    @onlyCUDA
+    @onlyAccelerator
     @dtypes(torch.float, torch.double, torch.float16, torch.bfloat16)
     @tf32_on_and_off(0.005)
     def test_bmm_cuda(self, device, dtype):
@@ -4237,7 +4237,7 @@ class TestNestedTensorSubclass(NestedTensorTestCase):
             grad_test_func, inputs=(a, b, c, weight, bias), check_batched_grad=False
         )
 
-    @onlyCUDA
+    @onlyAccelerator
     @dtypes(torch.float32)
     @serialTest()
     def test_linear_backward_memory_usage(self, device, dtype):
@@ -4245,7 +4245,8 @@ class TestNestedTensorSubclass(NestedTensorTestCase):
         # for higher dim input sizes.
         # See https://github.com/pytorch/pytorch/issues/141112
         B, D, max_seq_len = 64, 512, 100
-        torch._C._cuda_clearCublasWorkspaces()
+        if self.device_type == "cuda":
+            torch._C._cuda_clearCublasWorkspaces()
         m = torch.nn.Linear(D, D, device=device)
         nt = torch.nested.as_nested_tensor(
             [
@@ -4259,11 +4260,10 @@ class TestNestedTensorSubclass(NestedTensorTestCase):
         # (B, j1, D) -> (B, j1, 1, D) for a higher dim input size
         nt = nt.unsqueeze(-2)
         # linear_backward() should not explode the max memory usage
-        torch.cuda.reset_max_memory_allocated()
+        torch.accelerator.reset_peak_memory_stats(device)
         m(nt).sum().backward()
         # expect under a GB for max memory allocated
-        max_after_gb = torch.cuda.max_memory_allocated(0) // (1024**3)
-        self.assertEqual(max_after_gb, 0)
+        self.assertLess(torch.accelerator.max_memory_allocated(device), 1024**3)
 
     def test_unary_pointwise(self, device):
         a = torch.randn(2, 3, requires_grad=True, dtype=torch.float64, device=device)
@@ -5710,7 +5710,7 @@ class TestNestedTensorSubclass(NestedTensorTestCase):
     @unittest.skipIf(
         PYTORCH_CUDA_MEMCHECK, "is_pinned uses failure to detect pointer property"
     )
-    @onlyCUDA
+    @onlyAccelerator
     def test_pin_memory(self, device):
         nt_contiguous, nt_noncontiguous = random_nt_noncontiguous_pair((2, 3, 6, 7))
         for nt in [nt_contiguous, nt_noncontiguous]:
@@ -5881,7 +5881,7 @@ class TestNestedTensorSubclass(NestedTensorTestCase):
     @unittest.skipIf(
         PYTORCH_CUDA_MEMCHECK, "is_pinned uses failure to detect pointer property"
     )
-    @onlyCUDA
+    @onlyAccelerator
     def test_jagged_layout_construction_with_pinned_memory(self, device):
         for tensor_list in self._get_example_tensor_lists():
             nt = torch.nested.nested_tensor(
@@ -6291,7 +6291,7 @@ class TestNestedTensorSubclass(NestedTensorTestCase):
             )
 
     @dtypes(torch.double, torch.half)
-    @onlyCUDA
+    @onlyAccelerator
     def test_device_dtype_transfer_updates_offsets(self, device, dtype):
         for tensor_list in self._get_example_tensor_lists():
             orig_device = torch.device("cpu")
@@ -7728,7 +7728,7 @@ torch.cuda.synchronize()
         self.assertIsNone(nt.grad)
         self.assertIsNone(nt._values.grad_fn)
 
-    @onlyCUDA
+    @onlyAccelerator
     @dtypes(torch.float64, torch.float32, torch.half)
     @parametrize(
         "contiguity",
