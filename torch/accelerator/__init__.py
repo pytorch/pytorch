@@ -274,7 +274,19 @@ def synchronize(device: Device = None, /) -> None:
         >>> torch.accelerator.synchronize()
         >>> elapsed_time_ms = start_event.elapsed_time(end_event)
     """
-    device_index = _get_device_index(device, optional=True)
+    # _accelerator_synchronizeDevice is a no-op for an uninitialized lazy-init
+    # backend, but resolving the current device index initializes that backend
+    # first. Keep synchronize() lazy-init/fork safe by checking initialization
+    # before asking for the current device index.
+    device_index = _get_device_index(device, optional=True, resolve_current=False)
+    if device_index is None:
+        acc = current_accelerator()
+        if acc is not None:
+            device_module = torch.get_device_module(acc)
+            is_initialized = getattr(device_module, "is_initialized", None)
+            if callable(is_initialized) and not is_initialized():
+                return
+        device_index = torch.accelerator.current_device_index()
     torch._C._accelerator_synchronizeDevice(device_index)
 
 
