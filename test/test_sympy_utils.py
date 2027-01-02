@@ -294,6 +294,31 @@ class TestCppPrinter(TestCase):
         self.assertIn("std::max", printed)
         self.assertIn("static_cast<int64_t>", printed)
 
+    def test_bitwise_and_where_precedence_in_comparisons(self):
+        from torch.utils._sympy.functions import (
+            BitwiseFn_bitwise_and,
+            BitwiseFn_bitwise_or,
+            BitwiseFn_bitwise_xor,
+            Where,
+        )
+
+        s0 = sympy.Symbol("s0", integer=True)
+        s1 = sympy.Symbol("s1", integer=True)
+        for fn, op in (
+            (BitwiseFn_bitwise_and, "&"),
+            (BitwiseFn_bitwise_or, "|"),
+            (BitwiseFn_bitwise_xor, "^"),
+        ):
+            expr = sympy.Lt(fn(s0, sympy.Integer(2)), sympy.Integer(1))
+            printed = CppPrinter().doprint(expr)
+            self.assertIn(f"(s0 {op} 2", printed)
+
+        top_bitwise = CppPrinter().doprint(BitwiseFn_bitwise_and(s0, s1))
+        self.assertTrue(top_bitwise.startswith("(") and top_bitwise.endswith(")"))
+
+        top_where = CppPrinter().doprint(Where(sympy.Gt(s0, 0), s0, s1))
+        self.assertTrue(top_where.startswith("(") and top_where.endswith(")"))
+
 
 class TestValueRanges(TestCase):
     hw_classification = HardwareClassification.GENERIC
