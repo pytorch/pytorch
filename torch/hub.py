@@ -864,9 +864,16 @@ def load_state_dict_from_url(
             digits of the SHA256 hash of the contents of the file. The hash is used to
             ensure unique names and to verify the contents of the file.
             Default: False
-        file_name (str, optional): name for the downloaded file. Filename from ``url`` will be used if not set.
+        file_name (str, optional): name for the downloaded file. Filename from ``url`` will be used
+            if not set. The name may not leave ``model_dir`` through ``..``, an absolute path or a
+            symlinked directory; a symlink as the final component is followed.
         weights_only(bool, optional): If True, only weights will be loaded and no complex pickled objects.
             Recommended for untrusted sources. See :func:`~torch.load` for more details.
+
+    Raises:
+        ValueError: If the download name (``file_name``, or the name taken from ``url`` when
+            ``file_name`` is not set) does not name a file inside ``model_dir``
+            (see ``file_name``).
 
     Example:
         >>> # xdoctest: +REQUIRES(env:TORCH_DOCTEST_HUB)
@@ -892,6 +899,27 @@ def load_state_dict_from_url(
     filename = os.path.basename(parts.path)
     if file_name is not None:
         filename = file_name
+    # The downloaded file must stay inside model_dir: a caller-supplied
+    # file_name (or the name derived from the URL) such as
+    # "../escaped.pth" or an absolute path must not redirect the download
+    # elsewhere. Only the directory part of the target is resolved, so a
+    # cached file inside model_dir that is a symlink to a file elsewhere
+    # still loads, while a directory component that resolves outside of
+    # model_dir is rejected.
+    joined = Path(model_dir) / filename
+    root = Path(model_dir).resolve()
+    target = joined.parent.resolve() / joined.name
+    if joined.name == ".." or not target.is_relative_to(root) or target == root:
+        raise ValueError(
+            f"download name '{filename}' does not name a file "
+            f"inside model_dir '{model_dir}'"
+        )
+    # Join with os.path.join rather than str(joined): pathlib drops a
+    # leading "." from model_dir, which would let a file_name starting
+    # with "~" become the first path component, and download_url_to_file
+    # expands a leading "~" to the user's home directory. Keeping
+    # model_dir as the first component keeps such a name a literal
+    # directory inside model_dir.
     cached_file = os.path.join(model_dir, filename)
     if not os.path.exists(cached_file):
         sys.stdout.write(f'Downloading: "{url}" to {cached_file}\n')
