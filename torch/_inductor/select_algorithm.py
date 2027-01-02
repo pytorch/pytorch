@@ -7455,6 +7455,12 @@ def _autotune_metadata(input_nodes):
     }
 
 
+def _backend_for_choice(choice: ChoiceCaller) -> str:
+    if isinstance(choice, TritonTemplateCaller):
+        return str(choice.info_dict().get("backend", "Triton"))
+    return "other"
+
+
 def _log_autotune_choices_stats(
     event_name: str, timings: dict[ChoiceCaller, float]
 ) -> None:
@@ -7462,11 +7468,19 @@ def _log_autotune_choices_stats(
     if not timings:
         return None
 
+    num_triton_choices = 0
+    num_gluon_choices = 0
+    for choice in timings:
+        backend = _backend_for_choice(choice).lower()
+        if backend == "triton":
+            num_triton_choices += 1
+        elif backend == "gluon":
+            num_gluon_choices += 1
+
     metadata: dict[str, int | float | str] = {
         "num_choices": len(timings),
-        "num_triton_choices": len(
-            [c for c in timings if isinstance(c, TritonTemplateCaller)]
-        ),
+        "num_triton_choices": num_triton_choices,
+        "num_gluon_choices": num_gluon_choices,
     }
 
     sorted_choices = sorted(timings, key=timings.__getitem__)
@@ -7476,22 +7490,24 @@ def _log_autotune_choices_stats(
         metadata["best_kernel_desc"] = best_choice.description
     metadata["best_time"] = timings[best_choice]
 
-    best_triton_pos = next(
-        (
-            i
-            for i, choice in enumerate(sorted_choices)
-            if isinstance(choice, TritonTemplateCaller)
-        ),
-        None,
-    )
-    if best_triton_pos is not None:
-        metadata["best_triton_pos"] = best_triton_pos
-        best_triton_kernel = sorted_choices[best_triton_pos]
-        if best_triton_pos != 0:
-            metadata["best_triton_time"] = timings[best_triton_kernel]
-            metadata["best_triton_kernel"] = best_triton_kernel.name
-            if best_triton_kernel.description:
-                metadata["best_triton_kernel_desc"] = best_triton_kernel.description
+    def _first_backend_pos(backend_name: str) -> int | None:
+        for i, choice in enumerate(sorted_choices):
+            if isinstance(choice, TritonTemplateCaller):
+                if _backend_for_choice(choice).lower() == backend_name:
+                    return i
+        return None
+
+    for backend in ("triton", "gluon"):
+        best_pos = _first_backend_pos(backend)
+        if best_pos is None:
+            continue
+        metadata[f"best_{backend}_pos"] = best_pos
+        best_kernel = sorted_choices[best_pos]
+        if best_pos != 0:
+            metadata[f"best_{backend}_time"] = timings[best_kernel]
+            metadata[f"best_{backend}_kernel"] = best_kernel.name
+            if best_kernel.description:
+                metadata[f"best_{backend}_kernel_desc"] = best_kernel.description
 
     payload = json.dumps(metadata)
     get_chromium_event_logger().add_event_data(
@@ -7519,11 +7535,8 @@ def _log_autotune_exceptions(
         exception_details = []
         for choice, exc in exceptions:
             try:
-                choice_type = (
-                    "triton" if isinstance(choice, TritonTemplateCaller) else "other"
-                )
                 data = {
-                    "choice_type": choice_type,
+                    "choice_type": _backend_for_choice(choice).lower(),
                     "choice": choice.description,
                     "exception_message": str(exc),
                 }
