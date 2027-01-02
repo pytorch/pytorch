@@ -47,6 +47,7 @@ from torch.testing._internal.common_mps import mps_ops_modifier
 from torch.testing._internal.common_utils import (
     decorateIf,
     gradcheck,
+    gradgradcheck,
     HardwareClassification,
     is_iterable_of_tensors,
     numpy_to_torch_dtype_dict,
@@ -1212,8 +1213,7 @@ class TestUnaryUfuncs(TestCase):
             self.assertEqual(res.real, out.real, atol=atol, rtol=rtol)
             self.assertEqual(res.imag, out.imag, atol=atol, rtol=rtol)
 
-    # It is not obvious how to merge this into OpInfo because these inputs
-    # succeed for gradcheck but are expected to fail for gradgradcheck
+    # OpInfo sample generation does not reliably emit exact zeros.
     @dtypes(torch.double)
     def test_sinc(self, device, dtype):
         # The derivative of sinc(x) at x=0 has to be special cased.
@@ -1228,6 +1228,10 @@ class TestUnaryUfuncs(TestCase):
             device=device,
         )
         gradcheck(torch.sinc, a)
+        gradgradcheck(torch.sinc, a)
+        (da,) = torch.autograd.grad(torch.sinc(a).sum(), a, create_graph=True)
+        (dda,) = torch.autograd.grad(da.sum(), a)
+        self.assertEqual(dda[0], -math.pi**2 / 3)
 
     # The order-1 Bessel gradients are indeterminate at x = 0 as written: 0/0 for
     # j1/i1 (limit 1/2) and (-inf) - (-inf) for y1 (limit +inf). OpInfo sample

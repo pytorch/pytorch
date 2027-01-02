@@ -5792,10 +5792,12 @@ Tensor log1p_backward(const Tensor& grad, const Tensor& self) {
 Tensor sinc_backward(const Tensor& grad, const Tensor& self) {
   auto self_pi = self * M_PI;
   auto self_squared_pi = self * self * M_PI;
-  auto out = grad *
-      ((self_pi * self_pi.cos() - self_pi.sin()) / self_squared_pi).conj();
-  return at::where(
-      self_squared_pi == 0.0, at::scalar_tensor(0.0, grad.options()), out);
+  auto is_zero = self_squared_pi == 0.0;
+  // Keep 0/0 out of the graph and use the leading Taylor term of sinc' there,
+  // so that differentiating again gives sinc''(0) = -pi^2 / 3 instead of NaN.
+  auto out = (self_pi * self_pi.cos() - self_pi.sin()) /
+      self_squared_pi.masked_fill(is_zero, 1.0);
+  return grad * at::where(is_zero, self_pi * (-M_PI / 3.0), out).conj();
 }
 
 // Because the backward of pad(input, pads) is just pad(grad_output, [-p for p
