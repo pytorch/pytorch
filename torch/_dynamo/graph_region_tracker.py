@@ -19,7 +19,6 @@ import copyreg
 import io
 import logging
 import math
-import operator
 import pickle
 from collections import defaultdict, deque
 from dataclasses import fields
@@ -28,8 +27,8 @@ from typing import Any, TYPE_CHECKING, TypeVar
 import torch._logging
 import torch.fx
 from torch._subclasses.fake_tensor import is_fake_tensor
+from torch.fx import map_arg
 from torch.utils._ordered_set import OrderedSet
-from torch.utils._pytree import tree_flatten
 
 from .graph_utils import _get_flat_args_unique
 
@@ -117,31 +116,18 @@ class InputPickler(pickle.Pickler):
         try:
             self.dump(obj)
             return self._stream.getvalue()
-        except (TypeError, AttributeError) as e:
+        except (TypeError, AttributeError, pickle.PicklingError) as e:
             raise NodeHashException from e
         finally:
             self._stream.seek(0)
             self._stream.truncate(0)
 
 
-def _extract_args(arg: object) -> object:
-    if isinstance(arg, Node):
-        return arg.meta.get("example_value")
-    elif isinstance(arg, (torch.Tensor, int)):
-        return arg
-    else:
-        return None
-
-
-def _normalize_args(
-    node: Node,
-) -> tuple[tuple[str, ...], tuple[object, ...]]:
-    flat_args, _ = tree_flatten(node.args)
-    sorted_kwargs = sorted(node.kwargs.items(), key=operator.itemgetter(0))
-    sorted_keys = tuple(sorted(node.kwargs.keys()))
-    flat_kwargs, _ = tree_flatten(sorted_kwargs)
-    all_args = flat_args + flat_kwargs
-    return (sorted_keys, tuple(_extract_args(arg) for arg in all_args))
+def _get_node_example_value(node: Node) -> Any:
+    if "example_value" not in node.meta:
+        raise NodeHashException("Missing example value for an FX argument")
+    # Tag the value so that a node is never confused with an equal literal.
+    return (Node, node.meta["example_value"])
 
 
 def _sort_with_ref_region(
@@ -222,9 +208,9 @@ class BackwardBfsArgIter:
 
 class GraphRegionTracker:
     """
-    GraphRegionTracker tracks each node added to the output graph and generates a key based on the source location,
-    instruction pointer, input shapes, and global state at the time the node is inserted into the graph. Nodes with
-    the same key are grouped together in a list of identical nodes (the value of node_to_duplicates).
+    GraphRegionTracker keys each node by its source location, operation, arguments,
+    and global state at insertion time. Nodes with the same key are grouped
+    together in node_to_duplicates.
 
     hash_to_duplicates: Dict[str, IdenticalNodes] - A dictionary mapping the key to a list of identical nodes
     node_to_duplicates: Dict[Node, IdenticalNodes] - A dictionary mapping a node to the list of identical nodes it belongs to
@@ -243,12 +229,17 @@ class GraphRegionTracker:
     ) -> str:
         from torch._inductor.codecache import sha256_hash
 
+        # This key is used only within the current trace, where the node keeps
+        # its callable target alive. Compare callable targets by identity.
+        target = node.target if type(node.target) is str else id(node.target)
         key = (
             get_global_state_key(),
             filename,
             lineno,
             instruction_pointer,
-            _normalize_args(node),
+            node.op,
+            target,
+            map_arg((node.args, node.kwargs), _get_node_example_value),
         )
         return sha256_hash(self.input_pickler.dumps(key))
 
