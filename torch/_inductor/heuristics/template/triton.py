@@ -5217,6 +5217,42 @@ class XPUInt8MMTemplateConfigHeuristic(INT8MMTemplateConfigMixin, XPUConfigHeuri
         self.exhaustive_configs = self.int8_mm_configs
 
 
+@register_template_heuristic(triton_grouped_mm_template.uid, "xpu")
+@register_template_heuristic(triton_scaled_grouped_mm_template.uid, "xpu")
+class XPUGroupedMMTemplateConfigHeuristic(
+    GroupedMMTemplateConfigMixin, XPUConfigHeuristic
+):
+    """Grouped MM template heuristic for XPU"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.grouped_mm_configs = [
+            GemmConfig(bm, bn, bk, ns, nw)
+            for (bm, bn, bk, ns, nw) in [
+                (16, 128, 32, 2, 4),
+                (16, 128, 64, 2, 8),
+                (32, 128, 32, 2, 8),
+                (32, 128, 64, 2, 8),
+                (32, 256, 32, 2, 16),
+                (64, 64, 32, 2, 8),
+                (64, 128, 32, 2, 8),
+                (64, 128, 64, 2, 8),
+                (64, 128, 64, 2, 16),
+                (64, 256, 32, 2, 16),
+                (64, 256, 64, 2, 16),
+                (128, 128, 32, 2, 16),
+                (128, 128, 64, 2, 16),
+                (128, 128, 64, 3, 16),
+                (128, 128, 64, 3, 32),
+                (128, 256, 32, 2, 16),
+                (128, 256, 32, 3, 32),
+                (128, 256, 64, 2, 32),
+                (256, 128, 32, 2, 32),
+                (256, 128, 64, 2, 32),
+            ]
+        ]
+
+
 class XPUDescriptorMMTemplateConfigMixin(MMTemplateConfigMixin):
     """Shared logic for the XPU mm templates, which drive the persistent descriptor
     template (stable descriptor API) with their own Xe2-tuned pools."""

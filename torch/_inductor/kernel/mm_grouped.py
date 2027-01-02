@@ -191,6 +191,8 @@ def get_flydsl_grouped_mm_template_kwargs(
 
 
 def has_grouped_mm_triton_support() -> bool:
+    if torch.xpu.is_available():
+        return True
     if not torch.cuda.is_available():
         return False
     if torch.version.hip:
