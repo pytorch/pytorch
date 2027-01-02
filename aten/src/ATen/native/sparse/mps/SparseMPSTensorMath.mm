@@ -929,67 +929,44 @@ static void sparse_mask_apply_out_mps_kernel(
   result._coalesced_(mask.is_coalesced());
 }
 
+// Projects the values of rhs onto the sparsity pattern of lhs (the mask).
+// The result keeps the indices of rhs, in the same order. Values of rhs with no
+// match in lhs become zero, and with accumulate_matches the others are multiplied
+// by the number of matches.
 static void sparse_mask_projection_out_mps_kernel(
     Tensor& result,
     const Tensor& lhs,
     const Tensor& rhs,
-    const OptTensor& /*x_hash_opt*/,
+    const OptTensor& lhs_hash_opt,
     bool accumulate_matches) {
 
   TORCH_CHECK(lhs.is_sparse() && rhs.is_sparse(), "sparse_mask_projection: expected sparse COO");
   TORCH_CHECK(lhs.sparse_dim() == rhs.sparse_dim(), "sparse_dim mismatch");
+  // sparse_mask_like_prepare_sparse_inputs sorts lhs and marks it as coalesced,
+  // but lhs can still contain duplicate indices.
+  TORCH_INTERNAL_ASSERT(lhs.is_coalesced());
 
-  auto lhs_c = lhs.coalesce();
-  auto rhs_c = rhs.coalesce();
-
-  const auto sd = lhs_c.sparse_dim();
-  const auto lhs_nnz = lhs_c._nnz();
-  const auto rhs_nnz = rhs_c._nnz();
-
-  auto commonDtype = at::result_type(lhs_c, rhs_c);
+  const auto commonDtype = at::result_type(lhs, rhs);
   TORCH_CHECK(canCast(commonDtype, result.scalar_type()),
               "Can't convert ", commonDtype, " to output ", result.scalar_type());
 
-  result.sparse_resize_(lhs.sizes(), lhs.sparse_dim(), lhs.dense_dim());
+  const auto lhs_keys = (lhs_hash_opt.has_value() ? *lhs_hash_opt : flatten_indices(lhs._indices(), lhs.sizes())).contiguous();
+  const auto rhs_keys = flatten_indices(rhs._indices(), rhs.sizes()).contiguous();
+  const auto match_counts = searchsorted_mps(lhs_keys, rhs_keys, /*out_int32=*/false, /*right=*/true)
+                                .sub_(searchsorted_mps(lhs_keys, rhs_keys));
 
-  auto lhs_indices = lhs_c._indices().contiguous();
-  auto rhs_values  = rhs_c._values().to(commonDtype).contiguous();
-  auto out_values = create_sparse_output_values(rhs_values, lhs_nnz, commonDtype);
+  const auto rhs_values = rhs._values();
+  std::vector<int64_t> counts_shape(rhs_values.dim(), 1);
+  counts_shape[0] = rhs._nnz();
+  const auto counts = match_counts.view(counts_shape);
 
-  if (lhs_nnz > 0 && rhs_nnz > 0) {
-    auto lhs_keys = flatten_indices(lhs_indices, lhs_c.sizes().slice(0, sd)).contiguous();
-    auto rhs_keys = flatten_indices(rhs_c._indices().contiguous(), rhs_c.sizes().slice(0, sd)).contiguous();
+  auto out_values = accumulate_matches ? rhs_values.mul(counts).to(result.scalar_type()) : rhs_values.clone();
+  // Fill explicitly, since multiplying inf or nan by a zero count gives nan.
+  out_values.masked_fill_(counts.eq(0), 0);
 
-    const auto A_is_lhs = (lhs_nnz <= rhs_nnz);
-    const auto lenA = A_is_lhs ? lhs_nnz : rhs_nnz;
-    const auto lenB = A_is_lhs ? rhs_nnz : lhs_nnz;
-    auto A_keys = A_is_lhs ? lhs_keys : rhs_keys;
-    auto B_keys = A_is_lhs ? rhs_keys : lhs_keys;
-
-    auto [outA_idx, outB_idx, M] = mps_intersect_binary_search(
-        A_keys, B_keys, lenA, lenB, A_is_lhs);
-
-    if (M > 0) {
-      auto idx_in_A = outA_idx.narrow(0, 0, M);
-      auto idx_in_B = outB_idx.narrow(0, 0, M);
-      auto idx_in_lhs = A_is_lhs ? idx_in_A : idx_in_B;
-      auto idx_in_rhs = A_is_lhs ? idx_in_B : idx_in_A;
-
-      const auto view_cols = rhs_values.numel() / std::max<int64_t>(rhs_nnz, 1);
-      auto rhs_rows = rhs_values.index_select(0, idx_in_rhs).contiguous();
-      auto rhs_rows_2d = rhs_rows.view({M, view_cols});
-      auto out_2d = out_values.view({lhs_nnz, view_cols});
-
-      if (accumulate_matches) {
-        out_2d.index_add_(0, idx_in_lhs, rhs_rows_2d);
-      } else {
-        out_2d.index_copy_(0, idx_in_lhs, rhs_rows_2d);
-      }
-    }
-  }
-
-  alias_into_sparse(result, lhs._indices(), out_values);
-  result._coalesced_(lhs.is_coalesced());
+  result.sparse_resize_(rhs.sizes(), rhs.sparse_dim(), rhs.dense_dim());
+  alias_into_sparse(result, rhs._indices().clone(), out_values);
+  result._coalesced_(rhs.is_coalesced());
 }
 
 static void sparse_mask_intersection_out_mps_kernel(
