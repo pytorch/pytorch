@@ -48,6 +48,7 @@ try:
         test_misc_grad,
         test_misc_isinstance,
         test_misc_iterators,
+        test_misc_mappings,
         test_misc_mark_dynamic,
         test_misc_setattr,
         test_misc_shape_env,
@@ -108,6 +109,7 @@ except ImportError:
     import test_misc_grad
     import test_misc_isinstance
     import test_misc_iterators
+    import test_misc_mappings
     import test_misc_mark_dynamic
     import test_misc_setattr
     import test_misc_shape_env
@@ -203,6 +205,7 @@ tests = [
     test_misc_iterators.IteratorTests,
     test_misc_user_classes.UserClassTests,
     test_misc_getattr.GetattrTests,
+    test_misc_mappings.MappingTests,
     test_namedtuples.NamedTupleTests,
     test_numpy.NumpyTests,
     test_repros.ReproTests,
