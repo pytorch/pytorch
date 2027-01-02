@@ -411,7 +411,7 @@ def cond_fake_tensor_mode(mode, pred, true_fn, false_fn, operands):
 
     merged_outs = []
     for true_out, false_out in zip(flat_true_outs, flat_false_outs):
-        merged_outs.append(_merge_output(true_out, false_out, mode))
+        merged_outs.append(_merge_output(true_out, false_out, mode, operands))
     return pytree.tree_unflatten(merged_outs, true_out_spec)
 
 
@@ -456,8 +456,10 @@ def _merge_output(
     a: torch.Tensor | int | None,
     b: torch.Tensor | int | None,
     mode: FakeTensorMode,
+    operands: tuple[Any, ...] | list[Any] = (),
 ):
     from torch.fx.experimental.symbolic_shapes import (
+        free_unbacked_symbols,
         has_free_unbacked_symbols,
         SymIntEqByExpr,
     )
@@ -528,20 +530,17 @@ def _merge_output(
     """
     merged_size: list[int | torch.SymInt] = []
 
-    def _has_unbacked_symbols(s: int | torch.SymInt) -> bool:
-        if isinstance(s, int):
-            return False
-        else:
-            return has_free_unbacked_symbols(s.node.expr)
+    def _has_leaked_unbacked_symbols(s: int | torch.SymInt) -> bool:
+        # Unbacked symbols of the operands are already bound in the parent graph.
+        return has_free_unbacked_symbols(s) and not (
+            free_unbacked_symbols(s) <= free_unbacked_symbols(operands)
+        )
 
     for s0, s1 in zip(a.size(), b.size()):
         # If there are unbacked symbols leaked out of true_branch or false_branch
         # we need to merge them with a new unbacked symbol and track in parent graph.
-        if (
-            not _has_unbacked_symbols(s0)
-            and not _has_unbacked_symbols(s1)
-            and SymIntEqByExpr(s0) == SymIntEqByExpr(s1)
-        ):
+        same_size = SymIntEqByExpr(s0) == SymIntEqByExpr(s1)
+        if same_size and not _has_leaked_unbacked_symbols(s0):
             merged_size.append(s0)
         else:
             if mode.shape_env is None:
