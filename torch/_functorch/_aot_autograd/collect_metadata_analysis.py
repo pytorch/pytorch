@@ -283,7 +283,9 @@ def run_functionalized_fw_and_collect_metadata(
 
         output_aliases = _OutputAliasAnalysis.from_outputs(flat_f_args, flat_f_outs)
         output_info = [
-            output_aliases.classify_output(o, desc, input_info, prior_grad_enabled)
+            output_aliases.classify_output(
+                o, desc, input_info, prior_grad_enabled, flat_f_outs
+            )
             for o, desc in zip(flat_f_outs, flat_f_outs_descs)
         ]
         intermediate_bases = output_aliases.intermediate_bases
@@ -619,6 +621,7 @@ class _OutputAliasAnalysis:
         desc: AOTOutput,
         input_info: list[InputAliasInfo],
         prior_grad_enabled: bool,
+        flat_f_outs: Sequence[Any],
     ) -> OutputAliasInfo:
         # Why Do We Care If Storage Changed?
         # It's important to understand the implications of storage changes in complex scenarios. Take this example:
@@ -704,18 +707,27 @@ class _OutputAliasAnalysis:
             #    (ii) alias_of_intermediate_save_as_output; or
             #    (iii) alias_of_intermediate_base_is_user_output.
             #
-            # No need to worry about in-place view operations here, since
-            # this functionalization step eliminates mutations.
-            #
-            # i.e. we have access to the actual base tensor, before the
-            # in-place operation was applied.
+            # Replay only the views after the runtime base. If the base
+            # changed after the output was created, from_relative returns
+            # None and we fall back to reconstructing from metadata.
             output_type
             in (
                 OutputType.alias_of_intermediate,
                 OutputType.alias_of_intermediate_save_as_output,
                 OutputType.alias_of_intermediate_base_is_user_output,
             )
-        ) or (
+            and base_idx is not None
+        ):
+            base_tensor = (
+                flat_f_outs[base_idx]
+                if output_type == OutputType.alias_of_intermediate_base_is_user_output
+                else self.intermediate_bases[base_idx]
+            )
+            if isinstance(o, FunctionalTensor) and isinstance(
+                base_tensor, FunctionalTensor
+            ):
+                view_meta_sequence = ViewMetaSequence.from_relative(o, base_tensor)
+        elif (
             # 2. If the output_type is alias_of_input, and no in-place view
             #    operation was run on the input (base tensor).
             #
