@@ -17878,6 +17878,35 @@ class TestNNDeviceType(NNTestCase):
 class TestNNCPU(NNTestCase):
     hw_classification = HardwareClassification.CPU
 
+    @dtypes(torch.float16, torch.bfloat16)
+    @parametrize_test("fp32_params", [False, True])
+    def test_layer_norm_gamma_beta_backward_cancellation(self, device, dtype, fp32_params):
+        # Two 32-row blocks contribute gradients of opposite sign and leave a small exact total,
+        # so partial sums rounded to dtype lose it. fp32 params are what CPU autocast produces.
+        # N is not a multiple of any vector width, so the last columns use the tail path.
+        M, N = 128, 130
+        x = torch.zeros(M, N, dtype=dtype, device=device)
+        x[:, 0] = 1
+        x[:, -1] = 1
+        grad_out = torch.zeros(M, N, dtype=dtype, device=device)
+        grad_out[:32] = 1000
+        grad_out[32:64] = -1000
+        grad_out[0] = 1008
+
+        grads = []
+        for input_dtype, param_dtype in (
+            (dtype, torch.float32 if fp32_params else dtype),
+            (torch.float64, torch.float64),
+        ):
+            weight = torch.ones(N, dtype=param_dtype, device=device, requires_grad=True)
+            bias = torch.zeros(N, dtype=param_dtype, device=device, requires_grad=True)
+            out = torch.nn.functional.layer_norm(x.to(input_dtype), [N], weight, bias, 1e-5)
+            out.backward(grad_out.to(input_dtype))
+            grads.append((weight.grad.double(), bias.grad.double()))
+        (dgamma, dbeta), (dgamma_ref, dbeta_ref) = grads
+        self.assertEqual(dgamma, dgamma_ref, atol=1, rtol=1e-2)
+        self.assertEqual(dbeta, dbeta_ref, atol=1, rtol=1e-2)
+
     @dtypes(torch.float)
     def test_slow_conv3d_empty_stride(self, device, dtype):
         # https://github.com/pytorch/pytorch/issues/121095
