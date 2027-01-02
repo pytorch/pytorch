@@ -571,6 +571,32 @@ class TestSparseOnlyCPU(TestSparseBase):
         test_shape(1000, 0, 100, 0)
         test_shape(1000, 100, 0, 0)
 
+    def test_add_dense_sparse_out_does_not_mutate_input(self, device):
+        # gh-211097: a different-dtype `out` used to accumulate into the dense input.
+        dense = torch.zeros(2, 2, device=device)
+        sparse = torch.eye(2, device=device).to_sparse()
+        out = torch.empty(2, 2, dtype=torch.float64, device=device)
+        dense_before = dense.clone()
+
+        torch.add(dense, sparse, out=out)
+        self.assertEqual(dense, dense_before)
+        self.assertEqual(out, torch.eye(2, dtype=torch.float64, device=device))
+
+        torch.add(dense, sparse, out=out)
+        self.assertEqual(dense, dense_before)
+        self.assertEqual(out, torch.eye(2, dtype=torch.float64, device=device))
+
+        torch.sub(dense, sparse, out=out)
+        self.assertEqual(dense, dense_before)
+        self.assertEqual(out, -torch.eye(2, dtype=torch.float64, device=device))
+
+        base = torch.zeros(3, 4, device=device)
+        view = base[1]
+        view_out = torch.empty(4, dtype=torch.float64, device=device)
+        torch.add(view, torch.ones(4, device=device).to_sparse(), out=view_out)
+        self.assertEqual(base, torch.zeros(3, 4, device=device))
+        self.assertEqual(view_out, torch.ones(4, dtype=torch.float64, device=device))
+
 
 class TestSparseOnlyCUDA(TestSparseBase):
     hw_classification = HardwareClassification.CUDA
