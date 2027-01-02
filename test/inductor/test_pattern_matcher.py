@@ -4318,6 +4318,133 @@ class TestPatternMatcherLogging(LoggingTestCase):
 
         self.assertTrue(counters["inductor"]["apply_gumbel_max_trick"] == 1)
 
+    def test_gumbel_max_trick_guards_and_kwargs(self):
+        device = GPU_TYPE if HAS_GPU else "cpu"
+        logits = torch.tensor(
+            [[0.0, 100.0], [-100.0, 300.0]], device=device, dtype=torch.float32
+        )
+        logits_fp16 = logits.to(torch.float16)
+        logits_3d = torch.tensor(
+            [
+                [[0.0, 100.0], [0.0, 100.0]],
+                [[-100.0, 300.0], [-100.0, 300.0]],
+            ],
+            device=device,
+            dtype=torch.float32,
+        )
+        expected_2d = torch.ones((2, 1), device=device, dtype=torch.int64)
+
+        # Non-last softmax dim, explicit dtype, or invalid/non-unit rate must not match.
+        def fn_dim0(x):
+            probs = F.softmax(x, dim=0)
+            q = torch.empty_like(x).exponential_(1.0)
+            return torch.argmax(probs / q, dim=-1, keepdim=True)
+
+        def fn_dim_neg2(x):
+            probs = F.softmax(x, dim=-2)
+            q = torch.empty_like(x).exponential_(1.0)
+            return torch.argmax(probs / q, dim=-1, keepdim=True)
+
+        def fn_dim_none_3d(x):
+            probs = F.softmax(x)
+            q = torch.empty_like(x).exponential_(1.0)
+            return torch.argmax(probs / q, dim=-1, keepdim=True)
+
+        def fn_dtype_f64(x):
+            probs = F.softmax(x, dim=-1, dtype=torch.float64)
+            q = torch.empty_like(x).exponential_(1.0)
+            return torch.argmax(probs / q, dim=-1, keepdim=True)
+
+        def fn_fp16_dtype_f32(x):
+            probs = F.softmax(x, dim=-1, dtype=torch.float32)
+            q = torch.empty_like(x).exponential_(1.0)
+            return torch.argmax(probs / q, dim=-1, keepdim=True)
+
+        def fn_rate2(x):
+            probs = F.softmax(x, dim=-1)
+            q = torch.empty_like(x).exponential_(lambd=2.0)
+            return torch.argmax(probs / q, dim=-1, keepdim=True)
+
+        def fn_lambd_true(x):
+            probs = F.softmax(x, dim=-1)
+            q = torch.empty_like(x).exponential_(lambd=True)
+            return torch.argmax(probs / q, dim=-1, keepdim=True)
+
+        neg_cases = [
+            (fn_dim0, logits),
+            (fn_dim_neg2, logits),
+            (fn_dim_none_3d, logits_3d),
+            (fn_dtype_f64, logits),
+            (fn_fp16_dtype_f32, logits_fp16),
+            (fn_rate2, logits),
+            (fn_lambd_true, logits),
+        ]
+        for fn, inp in neg_cases:
+            torch._dynamo.reset()
+            counters.clear()
+            ref = fn(inp)
+            out = torch.compile(fn)(inp)
+            self.assertEqual(counters["inductor"]["apply_gumbel_max_trick"], 0)
+            self.assertEqual(out, ref)
+
+        # Default/keyword forms, generator kwarg, and positive last dim must match.
+        def fn_default_rate(x):
+            probs = F.softmax(x, dim=-1)
+            q = torch.empty_like(x).exponential_()
+            return torch.argmax(probs / q, dim=-1, keepdim=True)
+
+        def fn_kw_lambd(x):
+            probs = F.softmax(x, dim=-1)
+            q = torch.empty_like(x).exponential_(lambd=1.0)
+            return torch.argmax(probs / q, dim=-1, keepdim=True)
+
+        def fn_kw_input(x):
+            probs = F.softmax(input=x, dim=-1)
+            q = torch.empty_like(x).exponential_(1.0)
+            return torch.argmax(probs / q, dim=-1, keepdim=True)
+
+        def fn_pos_last_dim(x):
+            probs = F.softmax(x, dim=1)
+            q = torch.empty_like(x).exponential_(1.0)
+            return torch.argmax(probs / q, dim=-1, keepdim=True)
+
+        def fn_gen_none(x):
+            probs = F.softmax(x, dim=-1)
+            q = torch.empty_like(x).exponential_(1.0, generator=None)
+            return torch.argmax(probs / q, dim=-1, keepdim=True)
+
+        def fn_kw_lambd_gen_none(x):
+            probs = F.softmax(x, dim=-1)
+            q = torch.empty_like(x).exponential_(lambd=1.0, generator=None)
+            return torch.argmax(probs / q, dim=-1, keepdim=True)
+
+        for fn in (
+            fn_default_rate,
+            fn_kw_lambd,
+            fn_kw_input,
+            fn_pos_last_dim,
+            fn_gen_none,
+            fn_kw_lambd_gen_none,
+        ):
+            torch._dynamo.reset()
+            counters.clear()
+            out = torch.compile(fn)(logits)
+            self.assertEqual(counters["inductor"]["apply_gumbel_max_trick"], 1)
+            self.assertEqual(out, expected_2d)
+
+        # Explicit torch.Generator must compile cleanly without crashing.
+        def fn_gen_obj(x):
+            g = torch.Generator(device=x.device)
+            g.manual_seed(0)
+            probs = F.softmax(x, dim=-1)
+            q = torch.empty_like(x).exponential_(1.0, generator=g)
+            return torch.argmax(probs / q, dim=-1, keepdim=True)
+
+        torch._dynamo.reset()
+        counters.clear()
+        out_gen = torch.compile(fn_gen_obj)(logits)
+        self.assertEqual(out_gen, expected_2d)
+
     def test_per_pattern_counter(self):
         """Test that per-pattern counters track individual pattern matches"""
         with unittest.mock.patch.dict(
