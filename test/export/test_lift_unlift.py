@@ -436,5 +436,46 @@ class ConstantAttrMapTest(TestCase):
         self.assertEqual(len(constant_attr_map), 1)
 
 
+    def test_unlift_buffer_copy_reads_pre_mutation_value(self):
+        # See https://github.com/pytorch/pytorch/issues/209924.
+        # ``older`` takes the old value of ``newer``, but the unlifted copy_
+        # for ``newer`` may run first, so ``older`` must read a snapshot.
+        class DelayLine(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("newer", torch.zeros(1))
+                self.register_buffer("older", torch.zeros(1))
+
+            def forward(self, x):
+                y = self.older + 0
+                self.older.copy_(self.newer)
+                self.newer.copy_(x)
+                return y
+
+        class DelayLineView(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("newer", torch.zeros(2, 3))
+                self.register_buffer("older", torch.zeros(3, 2))
+
+            def forward(self, x):
+                y = self.older + 0
+                self.older.copy_(self.newer.t())
+                self.newer.copy_(x)
+                return y
+
+        for cls, shape in ((DelayLine, (1,)), (DelayLineView, (2, 3))):
+            ep = torch.export.export(cls(), (torch.zeros(shape),))
+            ep = ep.run_decompositions({})
+            eager, unlifted = cls(), ep.module()
+            for i in range(1, 5):
+                x = torch.arange(1, 1 + torch.zeros(shape).numel()).reshape(
+                    shape
+                ).float() * i
+                self.assertEqual(eager(x), unlifted(x))
+            # Re-running decompositions on the unlifted program must stay valid.
+            ep.run_decompositions({})
+
+
 if __name__ == "__main__":
     run_tests()
