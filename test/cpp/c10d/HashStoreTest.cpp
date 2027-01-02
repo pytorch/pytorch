@@ -90,6 +90,11 @@ TEST(HashStoreTest, testGetAndSetWithPrefix) {
   testGetSet("testPrefix");
 }
 
+TEST(HashStoreTest, testAddOverflowPreservesValue) {
+  c10d::HashStore store;
+  c10d::test::testAddOverflow(store, store);
+}
+
 TEST(HashStoreTest, testStressStore) {
   stressTestStore();
 }
