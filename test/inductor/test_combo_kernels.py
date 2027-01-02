@@ -584,6 +584,74 @@ class ComboKernelTests(TestCase):
         self.assertEqual(torch._inductor.metrics.generated_kernel_count, 1)
 
     @requires_gpu_and_triton
+    @parametrize("autotune", (0, 1))
+    def test_int_div_mod_masked_zero_no_oob_write(self, autotune):
+        # Regression test for https://github.com/pytorch/pytorch/issues/211969
+        # In a combo kernel, inactive lanes (`xmask == False`) can feed 0 (or
+        # -1 against INT_MIN) into integer `%` or `//` via masked scalar
+        # broadcast or `cat` loads. Without a pre-operation divisor guard, LLVM
+        # assumes `xmask` is always True (else UB) and drops `xmask` from
+        # `tl.store`, overwriting elements past the slice end in `buf`.
+        ops_to_test = [
+            torch.fmod,
+            torch.remainder,
+            lambda x, y: torch.div(x, y, rounding_mode="trunc"),
+        ]
+        sentinel = 0x55
+        int_min = torch.iinfo(torch.int64).min
+        a = torch.tensor([7, 8, 9], device=GPU_TYPE, dtype=torch.int64)
+        b = torch.tensor([3], device=GPU_TYPE, dtype=torch.int64)
+        b1 = torch.tensor([3, 3], device=GPU_TYPE, dtype=torch.int64)
+        b2 = torch.tensor([3], device=GPU_TYPE, dtype=torch.int64)
+        c = torch.tensor([4], device=GPU_TYPE, dtype=torch.int64)
+        big = torch.ones(1024, device=GPU_TYPE, dtype=torch.float32)
+        expected_tail = torch.full(
+            (2048 - 3,), sentinel, device=GPU_TYPE, dtype=torch.int64
+        )
+        expected_big = big + 1
+
+        with (
+            fresh_cache(),
+            torch._inductor.config.patch(combo_kernels_autotune=autotune),
+        ):
+            for op in ops_to_test:
+                cases = [
+                    lambda buf, _op=op: (buf[:3].copy_(_op(a, b)), big + 1)[1],
+                    lambda buf, _op=op: (
+                        buf[:3].copy_(_op(a, torch.cat([b1, b2]))),
+                        big + 1,
+                    )[1],
+                    lambda buf, _op=op: (
+                        buf[:3].copy_(
+                            _op(torch.full_like(a, int_min), c.expand_as(a) - 1)
+                        ),
+                        big + 1,
+                    )[1],
+                ]
+                for fn in cases:
+                    torch._dynamo.reset()
+                    torch._inductor.metrics.reset()
+
+                    ref_buf = torch.full(
+                        (2048,), sentinel, device=GPU_TYPE, dtype=torch.int64
+                    )
+                    fn(ref_buf)
+
+                    buf = torch.full(
+                        (2048,), sentinel, device=GPU_TYPE, dtype=torch.int64
+                    )
+                    out_big, kernels = run_and_get_kernels(torch.compile(fn), buf)
+                    torch.accelerator.synchronize()
+
+                    if self.check_kernel_count:
+                        self.assertEqual(len(kernels), 1)
+                    self.assertIn("tl.store", kernels[0])
+                    self.assertEqual(out_big, expected_big)
+                    self.assertEqual(buf[:3], ref_buf[:3])
+                    self.assertEqual(buf[3:], expected_tail)
+                    self.assertIn("tl.full([1], 1, tl.int64)", kernels[0])
+
+    @requires_gpu_and_triton
     def test_backend_without_foreach_feature(self):
         def fn(a, b, c):
             return torch.relu(a), torch.sigmoid(b), torch.tanh(c)

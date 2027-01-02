@@ -4715,6 +4715,196 @@ for dtype in (torch.int32, torch.int64):
                 b = torch.full((8,), 0, device=self.device, dtype=dtype)
                 self.common(fn, (a, b))
 
+    @skip_if_cpu
+    @skip_if_not_triton
+    def test_int_div_mod_where_zero_divisor(self):
+        """Regression test for https://github.com/pytorch/pytorch/issues/211969."""
+
+        # Integer `%` and `//` by zero (and signed INT_MIN by -1) are immediate
+        # UB in LLVM, so without a pre-operation divisor guard LLVM optimizes
+        # away surrounding `torch.where` checks.
+        def truncdiv(x, y):
+            return torch.div(x, y, rounding_mode="trunc")
+
+        for dtype in test_int_dtypes:
+            info = torch.iinfo(dtype)
+            if dtype.is_signed:
+                a_vals = [7, 8, 9, -7, -8, -9, 0, info.min, info.max, info.min]
+                b_vals = [0, 3, 5, 0, -3, 5, 0, 0, -3, -1]
+            else:
+                a_vals = [7, 8, 9, 0, 255, 128, 1, 42]
+                b_vals = [0, 3, 5, 0, 0, 7, 1, 0]
+            a = torch.tensor(a_vals, device=self.device, dtype=dtype)
+            b = torch.tensor(b_vals, device=self.device, dtype=dtype)
+            a_strided = torch.stack([a, a], dim=-1)[:, 0]
+            b_strided = torch.stack([b, b], dim=-1)[:, 0]
+            s_a = torch.tensor(7, device=self.device, dtype=dtype)
+            s_b = torch.tensor(0, device=self.device, dtype=dtype)
+
+            def fn(x, y, _signed=dtype.is_signed, _min=info.min):
+                safe = y != 0
+                if _signed:
+                    safe = safe & ~((x == _min) & (y == -1))
+                return (
+                    torch.where(safe, torch.fmod(x, y), 0),
+                    torch.where(safe, torch.remainder(x, y), 0),
+                    torch.where(safe, truncdiv(x, y), 0),
+                    torch.where(~safe, 42, torch.fmod(x, y)),
+                    torch.where(~safe, 42, torch.remainder(x, y)),
+                    torch.where(~safe, 42, truncdiv(x, y)),
+                )
+
+            self.common(fn, (a, b))
+            self.common(fn, (a_strided, b_strided))
+
+            if dtype.is_signed:
+                a_safe_neg1 = torch.tensor(
+                    [info.min + 1, -7, 7, info.min], device=self.device, dtype=dtype
+                )
+                b_safe_neg1 = torch.tensor(
+                    [-1, -1, -1, 3], device=self.device, dtype=dtype
+                )
+
+                def fn_neg1(x, y):
+                    return torch.fmod(x, y), torch.remainder(x, y), truncdiv(x, y)
+
+                self.common(fn_neg1, (a_safe_neg1, b_safe_neg1))
+
+                a_min = torch.tensor([info.min, -7, 7], device=self.device, dtype=dtype)
+                b_neg1 = torch.tensor([-1, -1, -1], device=self.device, dtype=dtype)
+                expected_zero = torch.zeros(3, device=self.device, dtype=dtype)
+                expected_quot = torch.tensor(
+                    [info.min, 7, -7], device=self.device, dtype=dtype
+                )
+                compiled_neg1 = torch.compile(fn_neg1, fullgraph=True)
+                self.assertEqual(
+                    compiled_neg1(a_min, b_neg1),
+                    (expected_zero, expected_zero, expected_quot),
+                )
+
+            def fn_0d(vec, sa, sb, _signed=dtype.is_signed, _min=info.min):
+                safe = sb != 0
+                if _signed:
+                    safe = safe & ~((sa == _min) & (sb == -1))
+                return (
+                    vec + torch.where(safe, torch.fmod(sa, sb), 0),
+                    vec + torch.where(safe, torch.remainder(sa, sb), 0),
+                    vec + torch.where(safe, truncdiv(sa, sb), 0),
+                )
+
+            self.common(fn_0d, (a, s_a, s_b))
+
+            if torch.device(self.device).type in ("cuda", "xpu"):
+                cpu_sa = torch.tensor(7, dtype=dtype)
+                cpu_sb = torch.tensor(0, dtype=dtype)
+                compiled_0d = torch.compile(fn_0d, fullgraph=True)
+                self.assertEqual(compiled_0d(a, cpu_sa, cpu_sb), (a, a, a))
+                if dtype.is_signed:
+                    cpu_min = torch.tensor(info.min, dtype=dtype)
+                    cpu_neg1 = torch.tensor(-1, dtype=dtype)
+                    self.assertEqual(compiled_0d(a, cpu_min, cpu_neg1), (a, a, a))
+
+    @skip_if_cpu
+    @skip_if_not_triton
+    def test_int_div_mod_symbolic_zero_divisor(self):
+        # Symbolic/arange and in-graph constant zero divisors must not fold into
+        # unguarded ModularIndexing/FloorDiv in IndexPropagation.
+        def truncdiv(x, y):
+            return torch.div(x, y, rounding_mode="trunc")
+
+        def fn(seed):
+            n = seed.shape[0]
+            dev = seed.device
+            x = torch.arange(1, n + 1, device=dev, dtype=torch.int64)
+            y = torch.arange(0, n, device=dev, dtype=torch.int64)
+            xn = -x
+            yn = -y
+            # Inactive lanes (i >= n) evaluate n - i <= 0 (including 0 at i == n).
+            i = torch.arange(n, device=dev, dtype=torch.int64)
+            pos_div = n - i
+            a_const = torch.full((n,), 7, device=dev, dtype=torch.int64)
+            z_const = torch.zeros((n,), device=dev, dtype=torch.int64)
+            cond = seed < 0
+            return (
+                torch.where(y != 0, torch.fmod(x, y), 0),
+                torch.where(y != 0, torch.remainder(x, y), 0),
+                torch.where(y != 0, truncdiv(x, y), 0),
+                torch.where(y != 0, torch.floor_divide(x, y), 0),
+                torch.where(yn != 0, torch.remainder(xn, yn), 0),
+                torch.fmod(i + 1, pos_div),
+                torch.remainder(i + 1, pos_div),
+                truncdiv(i + 1, pos_div),
+                torch.floor_divide(i + 1, pos_div),
+                torch.where(cond, torch.fmod(a_const, z_const), 0),
+                torch.where(cond, torch.remainder(a_const, z_const), 0),
+                torch.where(cond, truncdiv(a_const, z_const), 0),
+                torch.where(cond, torch.floor_divide(a_const, z_const), 0),
+            )
+
+        seed = torch.ones(6, device=self.device, dtype=torch.int64)
+        self.common(fn, (seed,))
+
+    @skip_if_cpu
+    @skip_if_not_triton
+    def test_int_div_mod_narrow_dtype_preservation(self):
+        # Ensure the integer divisor guard preserves narrow integer dtypes
+        # (uint8, int8, int16) instead of promoting them to int32.
+        def truncdiv(x, y):
+            return torch.div(x, y, rounding_mode="trunc")
+
+        for dtype in [torch.uint8, torch.int8, torch.int16]:
+            max_val = torch.iinfo(dtype).max
+            if dtype == torch.uint8:
+                x = torch.randint(1, 250, (4, 4096), device=self.device, dtype=dtype)
+            else:
+                x = torch.randint(-100, 100, (4, 4096), device=self.device, dtype=dtype)
+            y = torch.randint(1, 20, (4, 4096), device=self.device, dtype=dtype)
+
+            def fn(a, b, _max=max_val):
+                r_fmod = torch.fmod(a, b)
+                r_rem = torch.remainder(a, b)
+                r_tdiv = truncdiv(a, b)
+                return (
+                    r_fmod.amax(dim=-1),
+                    r_rem.amax(dim=-1),
+                    r_tdiv.amax(dim=-1),
+                    (-r_fmod).to(torch.int64),
+                    (-r_rem).to(torch.int64),
+                    (-r_tdiv).to(torch.int64),
+                    (r_fmod + _max).to(torch.int64),
+                    (r_rem + _max).to(torch.int64),
+                    (r_tdiv + _max).to(torch.int64),
+                )
+
+            self.common(fn, (x, y))
+
+    @skip_if_cpu
+    @skip_if_halide
+    def test_float_div_mod_zero_divisor(self):
+        # Floating-point fmod, remainder, and trunc-div by 0.0 must follow
+        # IEEE 754 semantics (NaN / +/-Inf) rather than the integer guard.
+        def fn(a, b):
+            return (
+                torch.fmod(a, b),
+                torch.remainder(a, b),
+                torch.div(a, b, rounding_mode="trunc"),
+            )
+
+        for dtype in [torch.float16, torch.bfloat16, torch.float32, torch.float64]:
+            if not self.is_dtype_supported(dtype):
+                continue
+            x = torch.tensor(
+                [-3.5, -0.0, 0.0, 3.5, float("inf"), float("-inf"), float("nan")],
+                device=self.device,
+                dtype=dtype,
+            )
+            y = torch.tensor(
+                [0.0, 0.0, -0.0, -0.0, 0.0, 2.0, 0.0],
+                device=self.device,
+                dtype=dtype,
+            )
+            self.common(fn, (x, y))
+
     def test_floordiv_float_accuracy(self):
         # Triton uses an approximate reciprocal for fp32 division, so a naive
         # floor(a / b) can be off by one when the true quotient is very close

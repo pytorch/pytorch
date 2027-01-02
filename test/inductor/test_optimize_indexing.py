@@ -595,6 +595,103 @@ class TestOptimizeIndexing(TestCase):
         self.assertEqual(masked.args[1].target, "value_expr")
         self.assertEqual(index_expr.target, "value_expr")
 
+    def test_sympy_ops_int_div_mod_lane_safety(self):
+        """Verify SymPyOps integer div/mod only folds when all SIMD lanes are UB-free."""
+        from torch._inductor.index_propagation import SymPyOps, TypedExpr
+        from torch._inductor.sizevars import SizeVarAllocator
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        i0 = sympy.Symbol("i0", integer=True, nonnegative=True)
+        x_pos = TypedExpr(i0 + 1, torch.int64)
+
+        # Safe positive and negative divisors still fold to SymPy expressions,
+        # including under NullHandler and _FakeGraph.
+        for handler_ctx in (
+            V.set_graph_handler(V.graph),
+            V.set_graph_handler(_FakeGraph()),
+        ):
+            with handler_ctx:
+                self.assertIsNot(
+                    SymPyOps.mod(x_pos, TypedExpr(4, torch.int64)), NotImplemented
+                )
+                self.assertIsNot(
+                    SymPyOps.floordiv(x_pos, TypedExpr(2, torch.int64)), NotImplemented
+                )
+                self.assertIsNot(
+                    SymPyOps.remainder(x_pos, TypedExpr(i0 + 1, torch.int64)),
+                    NotImplemented,
+                )
+                self.assertIsNot(
+                    SymPyOps.remainder(
+                        TypedExpr(-i0 - 1, torch.int64), TypedExpr(-4, torch.int64)
+                    ),
+                    NotImplemented,
+                )
+
+        # Kernel-wide ShapeEnv bounds allow guarded dynamic dims (s0 >= 2) to
+        # fold while rejecting zero-capable dynamic dims (s1 >= 0).
+        shape_env = ShapeEnv()
+        s0 = sympy.Symbol("s0", integer=True)
+        s1 = sympy.Symbol("s1", integer=True)
+        zb0 = sympy.Symbol("zb0")
+        shape_env.var_to_range[s0] = ValueRanges(2, 64)
+        shape_env.var_to_range[s1] = ValueRanges(0, 64)
+        shape_env.var_to_range[zb0] = ValueRanges(sympy.false, sympy.true)
+
+        class _ShapeEnvGraph:
+            sizevars = SizeVarAllocator(shape_env)
+
+        with V.set_graph_handler(_ShapeEnvGraph()):
+            self.assertIsNot(
+                SymPyOps.mod(x_pos, TypedExpr(s0, torch.int64)), NotImplemented
+            )
+            self.assertIsNot(
+                SymPyOps.floordiv(x_pos, TypedExpr(s0, torch.int64)), NotImplemented
+            )
+            self.assertIsNot(
+                SymPyOps.remainder(x_pos, TypedExpr(s0, torch.int64)), NotImplemented
+            )
+            for bad in (TypedExpr(s1, torch.int64), TypedExpr(zb0, torch.int64)):
+                self.assertIs(SymPyOps.mod(x_pos, bad), NotImplemented)
+                self.assertIs(SymPyOps.floordiv(x_pos, bad), NotImplemented)
+                self.assertIs(SymPyOps.remainder(x_pos, bad), NotImplemented)
+            self.assertIs(
+                SymPyOps.remainder(
+                    TypedExpr(zb0, torch.int64), TypedExpr(2, torch.int64)
+                ),
+                NotImplemented,
+            )
+
+        # Zero-capable or inactive-lane zero divisors must not fold.
+        for op in (SymPyOps.mod, SymPyOps.floordiv, SymPyOps.remainder):
+            self.assertIs(op(x_pos, TypedExpr(0, torch.int64)), NotImplemented)
+            self.assertIs(op(x_pos, TypedExpr(i0, torch.int64)), NotImplemented)
+            self.assertIs(op(x_pos, TypedExpr(3 - i0, torch.int64)), NotImplemented)
+        self.assertIs(
+            SymPyOps.remainder(
+                TypedExpr(-i0 - 1, torch.int64), TypedExpr(-i0, torch.int64)
+            ),
+            NotImplemented,
+        )
+
+        # Signed (INT_MIN, -1) must not fold (including INT32_MIN in int64 when
+        # indexing selects 32-bit index_dtype), while non-INT_MIN / -1 may fold.
+        int64_min = TypedExpr(torch.iinfo(torch.int64).min, torch.int64)
+        int32_min_as_i64 = TypedExpr(torch.iinfo(torch.int32).min, torch.int64)
+        neg_one = TypedExpr(-1, torch.int64)
+        two = TypedExpr(2, torch.int64)
+        sym_bool = TypedExpr(sympy.Ge(s0, 4), torch.int64)
+        py_bool = TypedExpr(False, torch.bool)
+        for op in (SymPyOps.mod, SymPyOps.floordiv, SymPyOps.remainder):
+            self.assertIs(op(int64_min, neg_one), NotImplemented)
+            self.assertIs(op(int32_min_as_i64, neg_one), NotImplemented)
+            self.assertIs(op(sym_bool, two), NotImplemented)
+            self.assertIs(op(two, sym_bool), NotImplemented)
+            self.assertIs(op(py_bool, two), NotImplemented)
+            self.assertIs(op(two, py_bool), NotImplemented)
+            self.assertIs(op(py_bool, TypedExpr(True, torch.bool)), NotImplemented)
+        self.assertIsNot(SymPyOps.mod(x_pos, neg_one), NotImplemented)
+
 
 if __name__ == "__main__":
     run_tests()
