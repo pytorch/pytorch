@@ -8,6 +8,7 @@ import random
 import sys
 import unittest
 import warnings
+from collections.abc import Callable
 from functools import partial
 from itertools import chain, product
 from numbers import Number
@@ -19,6 +20,7 @@ import torch.autograd.forward_ad as fwAD
 from torch import inf, nan
 from torch.profiler import kineto_available
 from torch.testing import make_tensor
+from torch.testing._internal.common_cuda import _get_torch_cuda_version
 from torch.testing._internal.common_device_type import (
     deviceCountAtLeast,
     dtypes,
@@ -59,6 +61,9 @@ from torch.testing._internal.common_methods_invocations import (
     generate_elementwise_binary_with_scalar_samples,
 )
 from torch.testing._internal.common_utils import (
+    _assert_inner_vectorized,
+    _get_compiled_cuda_arch,
+    _skipUnlessInnerVectorizedElementwiseKernel,
     decorateIf,
     gradcheck,
     HardwareClassification,
@@ -70,6 +75,7 @@ from torch.testing._internal.common_utils import (
     set_default_dtype,
     skipIfTorchDynamo,
     slowTest,
+    subtest,
     TEST_SCIPY,
     TEST_WITH_ROCM,
     TEST_WITH_TORCHDYNAMO,
@@ -5085,6 +5091,152 @@ class TestChebyshevNanPropagationDevice(TestCase):
                 self.assertTrue(actual[0, 1].isnan().item())
 
 
+_INNER_DIM_BINARY_CASES = (
+    subtest(
+        (16, lambda make: (make((1031, 1)), make((1031, 128))[:, 64:])),
+        name="column_and_slice",
+    ),
+    subtest(
+        (
+            16,
+            lambda make: (
+                make((1031, 1)).expand(-1, 64),
+                make((1031, 1)).expand(-1, 64),
+            ),
+        ),
+        name="two_expanded_columns",
+    ),
+    subtest((16, lambda make: (make((8, 64)), make((64,)))), name="512_elements"),
+    subtest((0, lambda make: (make((7, 64)), make((64,)))), name="448_elements"),
+    subtest((32, lambda make: (make((2**15, 64)), make((64,)))), name="4_mib"),
+    subtest(
+        (16, lambda make: (make((2**15 - 1, 64)), make((64,)))), name="under_4_mib"
+    ),
+    subtest(
+        (16, lambda make: (make((2**15 + 7, 80))[:, 8:72], make((64,)))),
+        name="data_32_byte_misaligned_past_4_mib",
+    ),
+    subtest(
+        (
+            0,
+            lambda make: (
+                make((33, 64 * 72 + 4))[:, :-4].unflatten(1, (64, 72))[..., :64],
+                make((64,)),
+            ),
+        ),
+        name="outer_stride_misaligned",
+    ),
+)
+
+
+def _make_condition_runs(shape: tuple[int, ...], *, device: str) -> torch.Tensor:
+    index = torch.arange(math.prod(shape), device=device).view(shape)
+    return index // 47 % 2 == 0
+
+
+_INNER_DIM_WHERE_CASES = (
+    subtest(
+        (
+            16,
+            torch.where,
+            lambda make_condition, make: (
+                make_condition((1031, 1)),
+                make((1031, 1)),
+                make((1031, 128))[:, 64:],
+            ),
+        ),
+        name="column_condition_and_self",
+    ),
+    subtest(
+        (
+            16,
+            torch.where,
+            lambda make_condition, make: (
+                make_condition((1031, 128))[:, 64:],
+                make((1031, 1)),
+                make((1031, 1)),
+            ),
+        ),
+        name="column_self_and_other",
+    ),
+    subtest(
+        (
+            16,
+            torch.where,
+            lambda make_condition, make: (
+                make_condition((1031, 128))[:, 64:],
+                make((1031, 1)),
+                make((1031, 128))[:, 64:],
+            ),
+        ),
+        name="column_self",
+    ),
+    subtest(
+        (
+            16,
+            torch.where,
+            lambda make_condition, make: (
+                make_condition((1031, 68))[:, 4:],
+                make((1031, 64)),
+                make((1031, 1)),
+            ),
+        ),
+        name="condition_only_4_byte_aligned",
+    ),
+    subtest(
+        (
+            0,
+            torch.where,
+            lambda make_condition, make: (
+                make_condition((1031, 128))[:, 1:65],
+                make((1031, 64)),
+                make((1031, 1)),
+            ),
+        ),
+        name="condition_misaligned",
+    ),
+    subtest(
+        (
+            16,
+            lambda condition_bytes, x, other: torch.where(
+                condition_bytes.view(torch.bool), x, other
+            ),
+            lambda make_condition, make: (
+                (2 * make_condition((1031, 128)).byte())[:, 64:],
+                make((1031, 64)),
+                make((1031, 1)),
+            ),
+        ),
+        name="condition_bytes_of_2",
+    ),
+    subtest(
+        (
+            16,
+            lambda condition, x, other: torch.where(condition, x, other, out=x),
+            lambda make_condition, make: (
+                make_condition((1031, 64)),
+                make((1031, 64)),
+                make((1031, 1)),
+            ),
+        ),
+        name="out_is_self",
+    ),
+    subtest(
+        (
+            0,
+            lambda x: torch.where(
+                (torch.arange(64, device=x.device) + 3) // 8 % 2 == 0,
+                x[:, :64],
+                x[:, 8:],
+                out=x[:, :64],
+            ),
+            lambda make_condition, make: (make((1031, 72)),),
+        ),
+        name="other_is_out_shifted_by_8_elements",
+    ),
+)
+
+
 class TestBinaryUfuncsCUDA(TestCase):
     hw_classification = HardwareClassification.CUDA
 
@@ -5204,6 +5356,85 @@ class TestBinaryUfuncsCUDA(TestCase):
         )
         self.assertEqual(
             result_neg, torch.tensor([-1.0, -1.0], dtype=dtype, device=device)
+        )
+
+    @parametrize("vector_bytes,make_inputs", _INNER_DIM_BINARY_CASES)
+    @_skipUnlessInnerVectorizedElementwiseKernel
+    def test_contiguous_inner_dim_binary_cases(
+        self,
+        device: str,
+        vector_bytes: int,
+        make_inputs: Callable[..., tuple[torch.Tensor, ...]],
+    ) -> None:
+        inputs = make_inputs(partial(make_tensor, dtype=torch.half, device=device))
+        _assert_inner_vectorized(self, torch.sub, *inputs, vector_bytes=vector_bytes)
+
+    @parametrize(
+        "dtype,op",
+        (
+            subtest((torch.bfloat16, torch.div), name="div_bfloat16"),
+            subtest(
+                (torch.bfloat16, torch.ops.aten.silu_backward),
+                name="silu_backward_bfloat16",
+            ),
+            subtest(
+                (torch.float, partial(torch.add, alpha=0.3)),
+                name="add_alpha_0_3_float32",
+            ),
+        ),
+    )
+    @_skipUnlessInnerVectorizedElementwiseKernel
+    def test_contiguous_inner_dim_binary_ops(
+        self, device: str, dtype: torch.dtype, op: Callable[..., torch.Tensor]
+    ) -> None:
+        make = partial(make_tensor, dtype=dtype, device=device)
+        is_float_on_sm80 = (
+            dtype == torch.float and _get_compiled_cuda_arch(device) == 80
+        )
+        _assert_inner_vectorized(
+            self,
+            op,
+            make((1031, 128))[:, 64:],
+            make((1031, 1)).expand(-1, 64),
+            vector_bytes=0 if is_float_on_sm80 else 16,
+        )
+
+    @parametrize("vector_bytes,op,make_inputs", _INNER_DIM_WHERE_CASES)
+    @_skipUnlessInnerVectorizedElementwiseKernel
+    def test_contiguous_inner_dim_where_cases(
+        self,
+        device: str,
+        vector_bytes: int,
+        op: Callable[..., torch.Tensor],
+        make_inputs: Callable[..., tuple[torch.Tensor, ...]],
+    ) -> None:
+        inputs = make_inputs(
+            partial(_make_condition_runs, device=device),
+            partial(make_tensor, dtype=torch.float, device=device),
+        )
+        _assert_inner_vectorized(self, op, *inputs, vector_bytes=vector_bytes)
+
+    @parametrize(
+        "dtype,row_count,vector_bytes",
+        (
+            subtest((torch.uint8, 2**16 + 7, 32), name="uint8_past_4_mib"),
+            subtest((torch.half, 1031, 16), name="float16"),
+            subtest((torch.int64, 1031, 16), name="int64"),
+        ),
+    )
+    @_skipUnlessInnerVectorizedElementwiseKernel
+    def test_contiguous_inner_dim_where_dtypes(
+        self, device: str, dtype: torch.dtype, row_count: int, vector_bytes: int
+    ) -> None:
+        make = partial(make_tensor, (row_count, 128), dtype=dtype, device=device)
+        is_miscompiled = dtype.itemsize <= 2 and _get_torch_cuda_version() < (12, 8)
+        _assert_inner_vectorized(
+            self,
+            torch.where,
+            _make_condition_runs((row_count, 128), device=device)[:, 64:],
+            make()[:, 64:],
+            make()[:, :64],
+            vector_bytes=0 if is_miscompiled else vector_bytes,
         )
 
     @dtypes(torch.float16, torch.bfloat16)

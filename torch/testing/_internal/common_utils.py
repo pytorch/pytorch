@@ -6036,6 +6036,77 @@ def noncontiguous_like(t):
     result.requires_grad_(t.requires_grad)
     return result
 
+def _assert_bitwise_equal(
+    test: TestCase, actual: torch.Tensor, expected: torch.Tensor
+) -> None:
+    test.assertEqual(actual.dtype, expected.dtype)
+    integer_dtype = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}[
+        actual.element_size()
+    ]
+    test.assertEqual(actual.view(integer_dtype), expected.view(integer_dtype))
+
+
+def _inner_strided_copy(tensor: torch.Tensor) -> torch.Tensor:
+    buffer = torch.empty(
+        (*tensor.shape[:-1], 2 * tensor.shape[-1]),
+        dtype=tensor.dtype,
+        device=tensor.device,
+    )[..., ::2]
+    return buffer.copy_(tensor)
+
+
+def _get_compiled_cuda_arch(device: str | torch.device) -> int:
+    major, minor = torch.cuda.get_device_capability(device)
+    device_arch = 10 * major + minor
+    compiled_archs = [
+        torch.cuda._extract_arch_version(arch)
+        for arch in torch.cuda.get_arch_list()
+        if arch.startswith(("compute_", f"sm_{major}"))
+    ]
+    return max(
+        (arch for arch in compiled_archs if arch <= device_arch), default=device_arch
+    )
+
+
+def _get_result_and_inner_vector_bytes(
+    op: Callable[..., torch.Tensor], *inputs: torch.Tensor
+) -> tuple[torch.Tensor, int]:
+    torch.cuda.synchronize()
+    with torch.profiler.profile() as prof:
+        result = op(*inputs)
+        torch.cuda.synchronize()
+    kernel_names = [
+        event.name
+        for event in prof.events()
+        if event.device_type == torch.autograd.DeviceType.CUDA
+    ]
+    if not kernel_names:
+        raise AssertionError("The profiler recorded no CUDA kernels")
+    vector_sizes = re.findall(
+        r"inner_vectorized_elementwise_kernel<(?:\(int\))?(\d+)", " ".join(kernel_names)
+    )
+    return result, max(map(int, vector_sizes), default=0) * result.element_size()
+
+
+def _assert_inner_vectorized(
+    test: TestCase,
+    op: Callable[..., torch.Tensor],
+    *inputs: torch.Tensor,
+    vector_bytes: int,
+) -> None:
+    expected = op(*map(_inner_strided_copy, torch.broadcast_tensors(*inputs)))
+    actual, actual_vector_bytes = _get_result_and_inner_vector_bytes(op, *inputs)
+    _assert_bitwise_equal(test, actual, expected)
+    max_vector_bytes = 32 if _get_compiled_cuda_arch(actual.device) >= 100 else 16
+    test.assertEqual(actual_vector_bytes, min(vector_bytes, max_vector_bytes))
+
+
+_skipUnlessInnerVectorizedElementwiseKernel = lazy_skip_if(
+    lambda: not torch.profiler.kineto_available() or torch.version.hip is not None,
+    "Needs Kineto and inner vectorization, which ROCm does not compile",
+)
+
+
 # TODO: remove this (prefer make_symmetric_matrices below)
 def random_symmetric_matrix(l, *batches, **kwargs):
     dtype = kwargs.get('dtype', torch.double)
