@@ -372,6 +372,19 @@ class SequenceParallelStyleTest(DTensorTestBase):
         return NUM_DEVICES
 
     @with_comms
+    def test_sequence_parallel_preserves_requires_grad(self):
+        mesh = init_device_mesh(self.device_type, (self.world_size,))
+
+        norm = nn.LayerNorm(12, device=self.device_type)
+        norm.weight.requires_grad = False
+        norm.bias.requires_grad = True
+
+        sp_norm = parallelize_module(norm, mesh, SequenceParallel())
+
+        self.assertFalse(sp_norm.weight.requires_grad)
+        self.assertTrue(sp_norm.bias.requires_grad)
+
+    @with_comms
     def test_sequence_parallel_style(self):
         mesh = init_device_mesh(self.device_type, (self.world_size,))
         # early init RNG tracker
