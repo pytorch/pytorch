@@ -30,8 +30,11 @@ from torch._functorch._aot_autograd.layouts import (
     BwOut,
     compiled_bw_in_layout,
     compiled_bw_out_layout,
+    compiled_fw_in_layout,
     compiled_fw_out_layout,
+    ForwardInputLayout,
     ForwardOutputLayout,
+    FwIn,
     FwOut,
     raw_returns_layout,
     runtime_fw_out_layout,
@@ -166,6 +169,10 @@ class TestAOTAutogradLayouts(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
     def test_boundary_enums_do_not_collide(self):
+        self.assertNotEqual(FwIn.FW_TOKENS, FwOut.FW_TOKENS)
+        self.assertNotEqual(FwIn.GRAPHSAFE_RNG, BwIn.GRAPHSAFE_RNG)
+        self.assertNotEqual(FwIn.RNG_SEED_OFFSET, BwIn.RNG_SEED_OFFSET)
+        self.assertNotEqual(FwIn.PRIMALS, "primals")
         self.assertNotEqual(FwOut.RNG_OFFSET, BwOut.RNG_OFFSET)
         self.assertNotEqual(FwOut.SAVED_SYMINTS, BwIn.SAVED_SYMINTS)
         self.assertNotEqual(FwOut.SAVED_TENSORS_VC, BwIn.SAVED_TENSORS_VC)
@@ -1654,6 +1661,235 @@ class TestAOTAutogradLayouts(TestCase):
                 x = torch.randn(4)
                 self.assertEqual(cf(x), x + 1)
                 self.assertEqual(seen_arities, [(3, 3)])
+
+    def test_compiled_fw_in_layout_and_debug_input_validation(self):
+        from torch._functorch._aot_autograd.descriptors import (
+            ForwardTokenAOTInput,
+            PhiloxForwardBaseOffsetAOTInput,
+            PhiloxForwardSeedAOTInput,
+        )
+        from torch._functorch._aot_autograd.graph_compile import (
+            _debug_validate_fw_input_layout,
+        )
+
+        outer_meta = _make_meta(
+            num_inputs=2,
+            num_tokens=1,
+            is_rng_op_functionalized=True,
+            num_graphsafe_rng_states=3,
+        )
+
+        # Plain (non-subclass) layout uses outer_meta.input_info directly
+        plain_in = compiled_fw_in_layout(outer_meta, None, include_graphsafe_rng=True)
+        self.assertIsInstance(plain_in, ForwardInputLayout)
+        self.assertEqual(
+            plain_in[FwIn.FW_TOKENS], SegmentSlice((FwIn.FW_TOKENS,), 0, 1)
+        )
+        self.assertEqual(plain_in[FwIn.PRIMALS], SegmentSlice((FwIn.PRIMALS,), 1, 3))
+        self.assertEqual(
+            plain_in[FwIn.GRAPHSAFE_RNG], SegmentSlice((FwIn.GRAPHSAFE_RNG,), 3, 6)
+        )
+        self.assertEqual(
+            plain_in[FwIn.RNG_SEED_OFFSET], SegmentSlice((FwIn.RNG_SEED_OFFSET,), 6, 8)
+        )
+        self.assertEqual(plain_in.total, 8)
+
+        # Subclass layout uses unwrapped inner_meta.input_info for PRIMALS
+        inner_meta = _make_meta(num_inputs=5)
+        sub_meta = SubclassMeta()
+        sub_meta.fw_metadata = inner_meta
+        tr_in = compiled_fw_in_layout(outer_meta, sub_meta, include_graphsafe_rng=True)
+        self.assertEqual(tr_in[FwIn.PRIMALS], SegmentSlice((FwIn.PRIMALS,), 1, 6))
+        self.assertEqual(
+            tr_in[FwIn.GRAPHSAFE_RNG], SegmentSlice((FwIn.GRAPHSAFE_RNG,), 6, 9)
+        )
+        self.assertEqual(
+            tr_in[FwIn.RNG_SEED_OFFSET], SegmentSlice((FwIn.RNG_SEED_OFFSET,), 9, 11)
+        )
+        self.assertEqual(tr_in.total, 11)
+
+        # Inference compiled layout omits GRAPHSAFE_RNG
+        inf_in = compiled_fw_in_layout(
+            outer_meta, sub_meta, include_graphsafe_rng=False
+        )
+        self.assertNotIn(FwIn.GRAPHSAFE_RNG, inf_in)
+        with self.assertRaisesRegex(KeyError, "graphsafe_rng"):
+            _ = inf_in[FwIn.GRAPHSAFE_RNG]
+        self.assertEqual(
+            inf_in[FwIn.RNG_SEED_OFFSET], SegmentSlice((FwIn.RNG_SEED_OFFSET,), 6, 8)
+        )
+        self.assertEqual(inf_in.total, 8)
+
+        # Debug validator passes on canonical order and reports labeled errors
+        from torch._functorch._aot_autograd.descriptors import DummyAOTInput
+
+        meta = _make_meta(
+            num_inputs=2,
+            num_tokens=1,
+            is_rng_op_functionalized=True,
+            num_graphsafe_rng_states=1,
+        )
+
+        def build_fw_in_gm(specs):
+            g = fx.Graph()
+            phs = []
+            for name, desc, val in specs:
+                p = g.placeholder(name)
+                if desc is not None:
+                    p.meta["desc"] = desc
+                if val is not None:
+                    p.meta["val"] = val
+                phs.append(p)
+            g.output((phs[0],))
+            return fx.GraphModule({}, g)
+
+        t_a = torch.empty(2, 3, dtype=torch.float32)
+        t_b = torch.empty(4, 5, dtype=torch.float64)
+        # Use distinct tensor instances in placeholder meta["val"] vs valid_args
+        # so the accept path exercises the dtype/ndim/shape comparison rather
+        # than short-circuiting on `p_val is arg`.
+        valid_specs = [
+            ("token0", ForwardTokenAOTInput(0), None),
+            ("primals_1", None, torch.empty_like(t_a)),
+            ("primals_2", None, torch.empty_like(t_b)),
+            ("fwd_rng_state_0", None, None),
+            ("fwd_seed", PhiloxForwardSeedAOTInput(), None),
+            ("fwd_base_offset", PhiloxForwardBaseOffsetAOTInput(), None),
+        ]
+        valid_args = [None, t_a, t_b, None, None, None]
+        gm = build_fw_in_gm(valid_specs)
+        _debug_validate_fw_input_layout(gm, valid_args, meta, None, is_inference=False)
+
+        # Inference layout (no GRAPHSAFE_RNG) and DummyAOTInput pass cleanly
+        inf_specs = [
+            ("token0", DummyAOTInput(0), None),
+            ("primals_1", None, torch.empty_like(t_a)),
+            ("primals_2", None, torch.empty_like(t_b)),
+            ("arg3_1", DummyAOTInput(1), None),
+            ("arg4_1", DummyAOTInput(2), None),
+        ]
+        _debug_validate_fw_input_layout(
+            build_fw_in_gm(inf_specs),
+            [None, t_a, t_b, None, None],
+            meta,
+            None,
+            is_inference=True,
+        )
+
+        with self.subTest("args_count_mismatch"):
+            with self.assertRaisesRegex(
+                AssertionError, r"forward adjusted_flat_args length.*ForwardInputLayout"
+            ):
+                _debug_validate_fw_input_layout(
+                    gm, valid_args[:-1], meta, None, is_inference=False
+                )
+
+        with self.subTest("placeholder_count_mismatch"):
+            with self.assertRaisesRegex(
+                AssertionError, r"forward graph placeholder count.*ForwardInputLayout"
+            ):
+                _debug_validate_fw_input_layout(
+                    build_fw_in_gm(valid_specs[:-1]),
+                    valid_args,
+                    meta,
+                    None,
+                    is_inference=False,
+                )
+
+        with self.subTest("swapped_primal_args_shape_dtype"):
+            with self.assertRaisesRegex(AssertionError, r"primal slot 0 mismatch"):
+                _debug_validate_fw_input_layout(
+                    gm,
+                    [None, t_b, t_a, None, None, None],
+                    meta,
+                    None,
+                    is_inference=False,
+                )
+
+        with self.subTest("swapped_primal_args_same_dtype_diff_shape"):
+            t_a_diff = torch.empty(3, 2, dtype=torch.float32)
+            with self.assertRaisesRegex(
+                AssertionError, r"primal slot 0 mismatch.*\(2, 3\).*\(3, 2\)"
+            ):
+                _debug_validate_fw_input_layout(
+                    gm,
+                    [None, t_a_diff, t_b, None, None, None],
+                    meta,
+                    None,
+                    is_inference=False,
+                )
+
+        bad_cases = [
+            (
+                "bad_token_desc",
+                [("token0", PhiloxForwardSeedAOTInput(), None), *valid_specs[1:]],
+                r"FwIn\.FW_TOKENS",
+            ),
+            (
+                "non_primal_desc_in_primals",
+                [
+                    valid_specs[0],
+                    ("primals_1", ForwardTokenAOTInput(1), t_a),
+                    *valid_specs[2:],
+                ],
+                r"FwIn\.PRIMALS",
+            ),
+            (
+                "rng_state_name_in_primals",
+                [
+                    valid_specs[0],
+                    ("fwd_rng_state_bad", None, t_a),
+                    *valid_specs[2:],
+                ],
+                r"FwIn\.PRIMALS",
+            ),
+            (
+                "graphsafe_rng_after_seed_offset",
+                [
+                    *valid_specs[:3],
+                    valid_specs[4],
+                    valid_specs[5],
+                    valid_specs[3],
+                ],
+                r"FwIn\.GRAPHSAFE_RNG",
+            ),
+            (
+                "swapped_offset_seed_desc",
+                [*valid_specs[:4], valid_specs[5], valid_specs[4]],
+                r"RNG_SEED_OFFSET\[0\].*PhiloxForwardSeedAOTInput",
+            ),
+            (
+                "swapped_offset_seed_no_desc_name_check",
+                [
+                    *valid_specs[:4],
+                    ("fwd_base_offset", None, None),
+                    ("fwd_seed", None, None),
+                ],
+                r"RNG_SEED_OFFSET\[0\].*fwd_seed",
+            ),
+            (
+                "fwd_seed_in_primals_no_desc",
+                [
+                    valid_specs[0],
+                    ("fwd_seed", None, None),
+                    valid_specs[2],
+                    valid_specs[3],
+                    valid_specs[1],
+                    valid_specs[5],
+                ],
+                r"FwIn\.PRIMALS.*non-primal segment",
+            ),
+        ]
+        for name, specs, regex in bad_cases:
+            with self.subTest(name):
+                with self.assertRaisesRegex(AssertionError, regex):
+                    _debug_validate_fw_input_layout(
+                        build_fw_in_gm(specs),
+                        valid_args,
+                        meta,
+                        None,
+                        is_inference=False,
+                    )
 
 
 def _make_arity_spy_compiler():

@@ -1071,3 +1071,7 @@ def _is_fwd_seed_offset(node: torch.fx.Node) -> bool:
 
 def _is_backward_state(node: torch.fx.Node) -> bool:
     return node.op == "placeholder" and isinstance(node.meta.get("val"), BackwardState)
+
+
+def _is_fwd_rng_state(node: torch.fx.Node) -> bool:
+    return node.op == "placeholder" and "fwd_rng_state" in str(node.target)
