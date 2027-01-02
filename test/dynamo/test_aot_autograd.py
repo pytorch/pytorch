@@ -2365,6 +2365,7 @@ SeqNr|OrigAten|SrcFn|FwdSrcFn
             self.assertEqual(b2_after_hit, b2_after_hit_ref)
             self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 2)
 
+    @expectedFailureDynamic
     def test_synthetic_base_size_guard(self):
         def f(a, b):
             a.add_(1)

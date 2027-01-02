@@ -2089,7 +2089,13 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
                 offset = base.storage_offset()
             if not isinstance(offset, int):
                 continue
-            if not all(isinstance(v, int) for v in (*size, *stride)):
+            if base is not None:
+                try:
+                    size = tuple(int(v) for v in size)
+                    stride = tuple(int(v) for v in stride)
+                except (TypeError, RuntimeError):
+                    size, stride = None, None
+            elif not all(isinstance(v, int) for v in (*size, *stride)):
                 size, stride = None, None
             self.synthetic_base_guard_groups.append(
                 (tuple(source_indices), size, stride, offset)

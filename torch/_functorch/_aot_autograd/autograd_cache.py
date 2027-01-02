@@ -648,7 +648,13 @@ def _collect_aliased_input_base_metadata(
             offset = base.storage_offset()
         if not isinstance(offset, int):
             continue
-        if not all(isinstance(v, int) for v in (*size, *stride)):
+        if base is not None:
+            try:
+                size = tuple(int(v) for v in size)
+                stride = tuple(int(v) for v in stride)
+            except (TypeError, RuntimeError):
+                size, stride = None, None
+        elif not all(isinstance(v, int) for v in (*size, *stride)):
             size, stride = None, None
         base_metadata.append((size, stride, offset))
     return tuple(base_metadata)
