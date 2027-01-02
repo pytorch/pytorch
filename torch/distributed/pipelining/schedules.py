@@ -21,8 +21,10 @@ import torch.distributed as dist
 from torch._dynamo import OptimizedModule
 from torch.cuda.graph_annotations import mark_kernels
 from torch.distributed.fsdp import FSDPModule, UnshardHandle
+from torch.distributed.tensor import DTensor
 from torch.nn.modules.loss import _Loss
 from torch.profiler import record_function
+from torch.utils._pytree import keystr, tree_flatten_with_path
 from torch.utils.hooks import RemovableHandle
 
 from ._p2p import (
@@ -116,6 +118,36 @@ _UnshardLookahead = Literal["full", "auto"] | tuple[int, ...]
 # _split_tensor so DTensor targets preserve their Shard placements instead of
 # being silently all-gathered to Replicate by the default dispatch path.
 _TARGET_CHUNK_SPEC = TensorChunkSpec(0)
+
+
+def _check_uniform_mb_shapes(mbs: list, name: str) -> None:
+    """
+    Stages infer P2P metadata and size their receive buffers from microbatch 0,
+    so every microbatch must carry tensors of the same shapes. Tensors are
+    matched by their pytree path, and DTensors by both global and local shape.
+    """
+
+    def shapes(mb: Any) -> dict[str, Any]:
+        return {
+            keystr(path): (
+                (leaf.shape, leaf.to_local().shape)
+                if isinstance(leaf, DTensor)
+                else leaf.shape
+            )
+            for path, leaf in tree_flatten_with_path(mb)[0]
+            if isinstance(leaf, torch.Tensor)
+        }
+
+    expected = shapes(mbs[0])
+    for i, mb in enumerate(mbs[1:], start=1):
+        actual = shapes(mb)
+        if actual != expected:
+            raise ValueError(
+                f"{name}[{i}] has tensor shapes {actual}, but {name}[0] has "
+                f"{expected}. Pipeline parallelism requires microbatches of equal "
+                "shape; when the schedule splits the batch, use a batch size "
+                f"divisible by the number of microbatches ({len(mbs)})."
+            )
 
 
 # Convenience shorthand for compute actions only since they are used in 'simple schedule format'
@@ -784,16 +816,22 @@ class _PipelineSchedule(ABC):
 
         if arg_mbs is not None:
             check_type_and_len(arg_mbs, "arg_mbs")
+            if self._num_stages > 1:
+                _check_uniform_mb_shapes(arg_mbs, "arg_mbs")
         else:
             arg_mbs = [()] * self._n_microbatches
 
         if kwarg_mbs is not None:
             check_type_and_len(kwarg_mbs, "kwarg_mbs")
+            if self._num_stages > 1:
+                _check_uniform_mb_shapes(kwarg_mbs, "kwarg_mbs")
         else:
             kwarg_mbs = [{}] * self._n_microbatches
 
         if target_mbs is not None:
             check_type_and_len(target_mbs, "target_mbs")
+            if self._num_stages > 1:
+                _check_uniform_mb_shapes(target_mbs, "target_mbs")
 
         if loss_kwarg_mbs is not None:
             check_type_and_len(loss_kwarg_mbs, "loss_kwarg_mbs")
