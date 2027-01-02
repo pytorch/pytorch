@@ -1396,7 +1396,6 @@ POINTWISE_XFAIL = frozenset(
         ("round_decimals_neg_3", "float32"),
         ("rsub", "bfloat16"),
         ("rsub", "float16"),
-        ("rsub", "float32"),
         ("special_bessel_j0", "float32"),
         ("special_bessel_j1", "float32"),
         ("special_bessel_y0", "float32"),
@@ -1410,7 +1409,6 @@ POINTWISE_XFAIL = frozenset(
         ("special_modified_bessel_i1", "float32"),
         ("sub", "bfloat16"),
         ("sub", "float16"),
-        ("sub", "float32"),
     }
 )
 

@@ -1684,6 +1684,20 @@ pointwise_overrides_data: dict[str, OverridesData] = dict(
         triton=lambda x, y, z: f"tl.fma({x}, {y}, {z})",
         name="fma",
     ),
+    # Older AMD LLVM can fold fptrunc(fma(...)) into v_fma_mixlo_f16,
+    # skipping FP32 rounding (llvm/llvm-project#236759). Tie the output to
+    # the input register to preserve the boundary without emitting a move.
+    fma_rn_f32=OverridesData(
+        name="fma_rn_f32",
+        cpp=lambda x, y, z: f"std::fma({x}, {y}, {z})",
+        cppvec=lambda x, y, z: f"fmadd({x}, {y}, {z})",
+        triton=lambda x, y, z: (
+            f"tl.inline_asm_elementwise('', '=v,0', [tl.fma({x}, {y}, {z})], "
+            "dtype=tl.float32, is_pure=True, pack=1)"
+            if torch.version.hip
+            else f"tl.fma({x}, {y}, {z})"
+        ),
+    ),
     # mul_rn: Multiplication with round-to-nearest. This prevents Triton's
     # compiler from fusing the multiplication with subsequent operations,
     # which is needed to match eager's rounding behavior in operations like

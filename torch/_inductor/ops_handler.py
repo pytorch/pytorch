@@ -614,6 +614,10 @@ class OpsHandler(Generic[T]):
     def fma(self, x: T, y: T, z: T) -> T:
         raise NotImplementedError
 
+    def fma_rn_f32(self, x: T, y: T, z: T) -> T:
+        """Fuse three FP32 operands and round to FP32 before any conversion."""
+        raise NotImplementedError
+
     def mul_rn(self, x: T, y: T) -> T:
         """Multiplication with round-to-nearest, preventing fusion with subsequent ops."""
         raise NotImplementedError
