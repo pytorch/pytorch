@@ -29,7 +29,6 @@ from torch._inductor.fx_passes.control_dependencies import (
 )
 from torch._logging import LazyString
 from torch._subclasses.fake_tensor import is_fake_tensor
-from torch.fx.experimental._backward_state import BackwardState
 from torch.fx.experimental.proxy_tensor import is_sym_node
 from torch.fx.experimental.symbolic_shapes import (
     find_symbol_binding_fx_nodes,
@@ -114,6 +113,7 @@ from ._aot_autograd.functional_utils import _is_functional_graph
 from ._aot_autograd.graph_compile import is_opaque_node
 from ._aot_autograd.logging_utils import get_aot_graph_name
 from ._aot_autograd.utils import (
+    _is_backward_state,
     _is_bwd_seed_offset,
     _is_fwd_seed_offset,
     _is_primal,
@@ -161,10 +161,6 @@ def _is_assert_only_symbool(node: fx.Node) -> bool:
 # Run DCE while overriding the definition of is_impure_node
 def is_not_collective(node: fx.Node) -> bool:
     return getattr(node.target, "namespace", None) != "_c10d_functional"
-
-
-def _is_backward_state(node: fx.Node) -> bool:
-    return node.op == "placeholder" and isinstance(node.meta.get("val"), BackwardState)
 
 
 def _remove_by_name(saved_values: list[fx.Node], name: str) -> None:

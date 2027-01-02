@@ -101,6 +101,7 @@ from .layouts import (
     compiled_bw_out_layout,
     compiled_fw_in_layout,
     compiled_fw_out_layout,
+    ForwardOutputLayout,
     FwIn,
     FwOut,
 )
@@ -139,6 +140,7 @@ from .subclass_utils import compute_inner_input_info_from_subclass_meta
 from .utils import (
     _get_inner_meta,
     _is_fwd_rng_state,
+    _is_fwd_seed_offset,
     _is_primal,
     contain_metadata_mutation_ops,
     get_default_generator,
@@ -1196,6 +1198,38 @@ _SAVED_FW_OUT_SEGMENTS = (
     FwOut.SAVED_SYMINTS,
 )
 
+_SAVED_FW_OUT_DESC_CLS: dict[
+    FwOut, type[SavedForBackwardsAOTOutput | SavedForBackwardsNoVcCheckAOTOutput]
+] = {
+    FwOut.SAVED_TENSORS_VC: SavedForBackwardsAOTOutput,
+    FwOut.SAVED_TENSORS_NO_VC: SavedForBackwardsNoVcCheckAOTOutput,
+    FwOut.SAVED_OPAQUE: SavedForBackwardsAOTOutput,
+    FwOut.SAVED_SYMINTS: SavedForBackwardsAOTOutput,
+}
+
+
+def _unwrap_output_desc(desc: object) -> object:
+    unwrapped = desc
+    while isinstance(unwrapped, _SUBCLASS_OUTPUT_WRAPPERS):
+        unwrapped = unwrapped.base
+    return unwrapped
+
+
+def _validate_saved_fw_segment_order(
+    fw_layout: ForwardOutputLayout,
+    outputs: Sequence[Any],
+    *,
+    context: str,
+) -> None:
+    for seg in _SAVED_FW_OUT_SEGMENTS:
+        for i, out in zip(fw_layout[seg].indices(), fw_layout.extract(seg, outputs)):
+            actual = _classify_saved_for_bw_node(out)
+            if actual is not seg:
+                raise AssertionError(
+                    f"{context} {i} ({out!r}) classified as "
+                    f"FwOut.{actual.name}, expected FwOut.{seg.name} ({fw_layout!r})"
+                )
+
 
 def _debug_validate_fw_output_descriptors(
     fw_module: torch.fx.GraphModule,
@@ -1208,25 +1242,21 @@ def _debug_validate_fw_output_descriptors(
     output_node = next(reversed(fw_module.graph.find_nodes(op="output")))
     outputs = output_node.args[0]
     fw_layout.check_len(outputs)
-    for seg in _SAVED_FW_OUT_SEGMENTS:
-        for out in fw_layout.extract(seg, outputs):
-            actual = _classify_saved_for_bw_node(out)
-            if actual is not seg:
-                raise AssertionError(
-                    f"Saved forward output {out!r} classified as FwOut.{actual.name}, "
-                    f"expected FwOut.{seg.name}"
-                )
+    _validate_saved_fw_segment_order(fw_layout, outputs, context="Forward output")
     descs = output_node.meta.get("desc")
-    if not isinstance(descs, (list, tuple)) or len(descs) != len(outputs):
+    if descs is None:
         return
+    if not isinstance(descs, (list, tuple)):
+        raise AssertionError(
+            f"Expected forward output desc to be a list or tuple, got {type(descs)}"
+        )
+    fw_layout.check_len(descs)
     for seg in fw_layout.segments:
         expected = _FW_OUT_EXPECTED_DESCS[seg]
         for desc in fw_layout.extract(seg, descs):
             if desc is None:
                 continue
-            unwrapped = desc
-            while isinstance(unwrapped, _SUBCLASS_OUTPUT_WRAPPERS):
-                unwrapped = unwrapped.base
+            unwrapped = _unwrap_output_desc(desc)
             if not isinstance(unwrapped, expected):
                 raise AssertionError(
                     f"Descriptor {desc!r} (unwrapped: {unwrapped!r}) in "
@@ -1249,18 +1279,20 @@ def _categorize_saved_tensors_for_backward(
     num_fw_outs_saved_for_bw = len(fw_outs_saved_for_bw)
 
     # Forward graph primal inputs mapped to their index in
-    # CompiledFunction.forward's args. Slice the PRIMALS range directly rather
-    # than calling extract() so unit tests with partial synthetic placeholder
-    # lists keep working; total placeholder count and non-primal segment
-    # ordering are checked later under config.debug_assert in
-    # _debug_validate_fw_input_layout. With tensor-subclass inputs the
-    # graph's inputs are unwrapped, and only the plain tensor inputs have an arg
-    # of their own.
+    # CompiledFunction.forward's args (excluding leading FW_TOKENS and trailing
+    # GRAPHSAFE_RNG / RNG_SEED_OFFSET). With tensor-subclass inputs the graph's
+    # inputs are unwrapped, and only the plain tensor inputs have an arg of
+    # their own.
     placeholders = fw_module.graph.find_nodes(op="placeholder")
     fw_in_layout = compiled_fw_in_layout(
         fw_metadata, maybe_subclass_meta, include_graphsafe_rng=True
     )
-    placeholders = placeholders[fw_in_layout.primals().slice]
+    if len(placeholders) != fw_in_layout.total:
+        raise AssertionError(
+            f"forward graph placeholder count ({len(placeholders)}) != "
+            f"{fw_in_layout!r} total ({fw_in_layout.total})"
+        )
+    placeholders = fw_in_layout.extract(FwIn.PRIMALS, placeholders)
     if fw_metadata.act_input_paths:
         # AsyncCollectiveTensor inputs are only waited on inside the compiled
         # forward, so the caller's tensor may be an unwaited wrapper.
@@ -1302,11 +1334,13 @@ def _categorize_saved_tensors_for_backward(
             # and opaque objects.
             if seg is FwOut.SAVED_TENSORS_NO_VC:
                 num_tensors_saved_with_no_vc_check += 1
-            if (
-                isinstance(node, torch.fx.Node)
-                and "val" in getattr(node, "meta", {})
-                and isinstance(node.meta["val"], torch.Tensor)
-            ):
+            if "val" in node.meta:
+                val = node.meta["val"]
+                if not isinstance(val, torch.Tensor):
+                    raise AssertionError(
+                        f"expected saved tensor node {node.name!r} to have Tensor val, "
+                        f"got {type(val)}"
+                    )
                 if node.name in bw_copy_dsts and node.name in input_idx:
                     saved_tensor_inputs_mutated_in_bw[
                         len(saved_tensor_is_graph_input)
@@ -1319,7 +1353,7 @@ def _categorize_saved_tensors_for_backward(
                 # record dynamic tensor activations
                 dynamic_dims: set[int] = {
                     dim
-                    for dim, size in enumerate(node.meta["val"].shape)
+                    for dim, size in enumerate(val.shape)
                     if not isinstance(size, int)
                 }
                 if dynamic_dims:
@@ -1327,9 +1361,6 @@ def _categorize_saved_tensors_for_backward(
                         len(saved_tensor_is_graph_input) - 1
                     ] = dynamic_dims
             else:
-                # Synthetic or custom-partitioned saved outputs without Tensor val
-                # metadata still occupy a saved-tensor slot; mark as non-input so
-                # saved_tensor_is_graph_input stays aligned with num_tensors_saved_for_bw.
                 saved_tensor_is_graph_input.append(False)
 
     fw_metadata.num_symints_saved_for_bw = num_symints_saved_for_bw
@@ -2047,6 +2078,28 @@ def _debug_validate_fw_input_layout(
     *,
     is_inference: bool,
 ) -> None:
+    """Validate compiled forward/inference input arity and segment alignment under debug_assert.
+
+    Checks:
+    1. Both ``adjusted_flat_args`` and ``fw_module`` placeholders match
+       ``compiled_fw_in_layout(...).total``.
+    2. Segment placement of ``FW_TOKENS`` (when ``desc`` is present),
+       ``PRIMALS`` (rejecting forward-token / Philox seed-offset descriptors
+       and ``fwd_rng_state`` / ``fwd_seed`` / ``fwd_base_offset`` names, and
+       comparing tensor ``(dtype, ndim, shape)`` against ``adjusted_flat_args``
+       without installing symbolic guards), ``GRAPHSAFE_RNG`` (training), and
+       positional ``(seed, offset)`` in ``RNG_SEED_OFFSET``.
+
+    Does not catch:
+    - swaps between two primals with identical dtype and shape,
+    - non-Tensor primals (e.g. ``SymInt`` / opaque), placeholders missing
+      ``meta["val"]``, or a Tensor swapped with a non-Tensor,
+    - moved tokens when placeholder ``desc`` metadata is absent,
+    - swapped or foreign desc-less nodes in ``RNG_SEED_OFFSET`` during inference
+      (``is_inference=True`` skips the name fallback),
+    - ``FW_TOKENS`` or ``RNG_SEED_OFFSET`` slots tagged with ``DummyAOTInput``,
+    - values in the non-primal segments of ``adjusted_flat_args`` (length-checked only).
+    """
     mode = "inference" if is_inference else "forward"
     fw_in_layout = compiled_fw_in_layout(
         fw_metadata, maybe_subclass_meta, include_graphsafe_rng=not is_inference
@@ -2071,13 +2124,38 @@ def _debug_validate_fw_input_layout(
                 f"{mode} placeholder {p.name!r} in FwIn.FW_TOKENS has unexpected "
                 f"desc {desc!r} ({fw_in_layout!r})"
             )
-    for p in fw_in_layout.extract(FwIn.PRIMALS, placeholders):
+    primal_phs = fw_in_layout.extract(FwIn.PRIMALS, placeholders)
+    primal_args = fw_in_layout.extract(FwIn.PRIMALS, adjusted_flat_args)
+    for slot_idx, (p, arg) in enumerate(zip(primal_phs, primal_args)):
         desc = p.meta.get("desc")
-        if _is_fwd_rng_state(p) or isinstance(desc, _NON_PRIMAL_FW_IN_DESCS):
+        if (
+            _is_fwd_rng_state(p)
+            or _is_fwd_seed_offset(p)
+            or isinstance(desc, _NON_PRIMAL_FW_IN_DESCS)
+        ):
             raise AssertionError(
                 f"{mode} placeholder {p.name!r} (desc={desc!r}) in FwIn.PRIMALS "
                 f"belongs to a non-primal segment ({fw_in_layout!r})"
             )
+        p_val = p.meta.get("val")
+        if (
+            isinstance(p_val, torch.Tensor)
+            and isinstance(arg, torch.Tensor)
+            and p_val is not arg
+        ):
+            if (
+                p_val.dtype != arg.dtype
+                or p_val.ndim != arg.ndim
+                or not all(
+                    statically_known_true(a == b)
+                    for a, b in zip(p_val.shape, arg.shape)
+                )
+            ):
+                raise AssertionError(
+                    f"{mode} primal slot {slot_idx} mismatch: placeholder {p.name!r} "
+                    f"({p_val.dtype}, shape={tuple(p_val.shape)}) != example arg "
+                    f"({arg.dtype}, shape={tuple(arg.shape)}) ({fw_in_layout!r})"
+                )
     if FwIn.GRAPHSAFE_RNG in fw_in_layout:
         for p in fw_in_layout.extract(FwIn.GRAPHSAFE_RNG, placeholders):
             if not _is_fwd_rng_state(p):
@@ -2097,8 +2175,8 @@ def _debug_validate_fw_input_layout(
                     f"({fw_in_layout!r})"
                 )
         elif not is_inference and expected_substr not in str(p.target):
-            # Inference seed/offset placeholders are named argN_M from
-            # traced_forward rather than fwd_seed/fwd_base_offset.
+            # Standard inference graphs attach PhiloxForward*AOTInput descs (and
+            # use make_fx fake_signature argN_M names rather than fwd_seed/fwd_base_offset).
             raise AssertionError(
                 f"{mode} placeholder {p.name!r} at FwIn.RNG_SEED_OFFSET[{slot_idx}] "
                 f"is not a {expected_substr} placeholder ({fw_in_layout!r})"

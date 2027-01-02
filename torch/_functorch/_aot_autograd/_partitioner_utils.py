@@ -8,9 +8,11 @@ from typing import TYPE_CHECKING
 import torch
 import torch.fx as fx
 from torch._library.fake_class_registry import FakeScriptObject
-from torch.fx.experimental._backward_state import BackwardState
 from torch.fx.experimental.proxy_tensor import is_sym_node, py_sym_types
-from torch.fx.experimental.symbolic_shapes import optimization_hint
+from torch.fx.experimental.symbolic_shapes import (
+    optimization_hint,
+    statically_known_true,
+)
 from torch.utils.checkpoint import CheckpointPolicy
 
 from .. import config
@@ -18,16 +20,18 @@ from .descriptors import (
     DummyAOTOutput,
     SAVED_FOR_BACKWARDS_OUTPUT_DESC_TYPES,
     SavedForBackwardsAOTOutput,
-    SavedForBackwardsNoVcCheckAOTOutput,
 )
 from .graph_compile import (
     _classify_saved_for_bw_node,
+    _SAVED_FW_OUT_DESC_CLS,
+    _SAVED_FW_OUT_SEGMENTS,
     _scan_saved_for_bw_counts,
-    _SUBCLASS_OUTPUT_WRAPPERS,
+    _unwrap_output_desc,
+    _validate_saved_fw_segment_order,
     is_opaque_node,
 )
 from .layouts import BackwardInputLayout, BwIn, ForwardOutputLayout, FwOut
-from .utils import _is_bwd_seed_offset, _is_tangent
+from .utils import _is_backward_state, _is_bwd_seed_offset, _is_tangent
 
 
 if TYPE_CHECKING:
@@ -147,8 +151,9 @@ def _find_saved_tensors_vc_fw_insert_idx(
 ) -> int:
     # Forward outputs place saved activations as:
     #   [...fwd_outputs, saved_tensors_vc, saved_tensors_no_vc, saved_opaque, saved_symints]
-    # (matching ViewAndMutationMeta.tensors_saved_for_backwards_with_vc_check_slice).
-    # Scan backward from the tail to the end of saved_tensors_vc, never crossing num_fwd_outputs.
+    # Scan backward from the tail to the end of saved_tensors_vc (matching the
+    # end of ViewAndMutationMeta.tensors_saved_for_backwards_with_vc_check_slice),
+    # never crossing num_fwd_outputs.
     idx = len(fw_outputs)
     while idx > num_fwd_outputs:
         node = fw_outputs[idx - 1]
@@ -167,24 +172,28 @@ def _find_saved_tensors_vc_fw_insert_idx(
 
 
 def _is_bw_non_saved_placeholder(node: fx.Node) -> bool:
-    """Return True for trailing non-saved backward placeholders (tangents, tokens, RNG, BackwardState)."""
+    """Return True for trailing non-saved backward placeholders (tangents, tokens via ``tangents_token*``, RNG, BackwardState)."""
     return (
         _is_tangent(node)
         or _is_bwd_seed_offset(node)
+        or _is_backward_state(node)
         or (
             node.op == "placeholder"
-            and isinstance(node.meta.get("val"), (BackwardState, torch.Generator))
+            and isinstance(node.meta.get("val"), torch.Generator)
         )
     )
 
 
 def _find_saved_tensors_vc_bw_insert_before(
-    bw_placeholders: Sequence[fx.Node],
-) -> fx.Node | None:
+    bw_graph: fx.Graph,
+) -> fx.Node:
     # Backward inputs place saved activations as:
     #   [saved_symints, saved_tensors_vc, saved_tensors_no_vc, saved_opaque, tangents, ...]
-    # Return the first placeholder after saved_tensors_vc so extra saved tensors stay
-    # before no_vc, opaque, trailing symints, tangents, seed/offset, BackwardState, and RNG inputs.
+    # Return the node to insert new saved_tensors_vc placeholders before so extra
+    # saved tensors stay before no_vc, opaque, trailing symints, tangents,
+    # seed/offset, BackwardState, and RNG inputs (falling back right after the
+    # last placeholder, or the first node when there are no placeholders).
+    bw_placeholders = list(bw_graph.find_nodes(op="placeholder"))
     seen_non_sym = False
     for node in bw_placeholders:
         if not seen_non_sym and is_sym_node(node):
@@ -197,7 +206,7 @@ def _find_saved_tensors_vc_bw_insert_before(
             or _is_bw_non_saved_placeholder(node)
         ):
             return node
-    return None
+    return bw_placeholders[-1].next if bw_placeholders else next(iter(bw_graph.nodes))
 
 
 def _splice_saved_vc_output_meta(
@@ -258,17 +267,27 @@ def _debug_validate_partitioned_saved_outputs(
 ) -> None:
     """Validate canonical saved-segment ordering and fw/bw alignment at partition exit.
 
+    Runs directly at partitioner exit (complementing
+    ``_debug_validate_fw_output_descriptors`` in ``graph_compile.py`` by also
+    covering ``invoke_subgraph`` / HOP-partitioner / ``local_map`` partitions,
+    pre-hook graphs, and forward/backward placeholder pairing).
+
     Checks that:
     1. Forward saved outputs ``fw_outs[num_fwd_outputs:]`` are ordered
        ``(SAVED_TENSORS_VC, SAVED_TENSORS_NO_VC, SAVED_OPAQUE, SAVED_SYMINTS)``.
     2. Leading backward placeholders match the exact same segment counts and
-       per-slot tensor ``(dtype, ndim)`` in ``BwIn`` order ``(SAVED_SYMINTS,
-       SAVED_TENSORS_VC, SAVED_TENSORS_NO_VC, SAVED_OPAQUE)``, contain no
-       trailing non-saved placeholders, and are followed (when more placeholders
-       exist) by a trailing non-saved placeholder.
-    3. When ``fw_out.meta["desc"]`` is present and length-matched, saved
-       descriptors are sequentially indexed ``0..total_saved-1`` with
-       ``SavedForBackwardsNoVcCheckAOTOutput`` on the no-vc range.
+       per-slot values in ``BwIn`` order ``(SAVED_SYMINTS, SAVED_TENSORS_VC,
+       SAVED_TENSORS_NO_VC, SAVED_OPAQUE)`` — comparing ``(dtype, ndim, shape)``
+       without installing symbolic guards for tensors, identity or static
+       equality for ``SymInt``s, and object identity for opaque objects —
+       contain no non-saved placeholders in the saved region, and are followed
+       (when more placeholders exist) by a trailing non-saved placeholder. Does
+       not catch swaps between two saved tensors with identical dtype and shape,
+       or two ``SymInt``s that are statically equal.
+    3. When ``fw_out.meta["desc"]`` is present, its length matches ``fw_outs``
+       and non-``None`` / non-``DummyAOTOutput`` saved descriptors are
+       sequentially indexed ``0..total_saved-1`` with the expected descriptor
+       class per segment.
     """
     fw_out_node = next(reversed(fw_module.graph.find_nodes(op="output")))
     fw_outs = fw_out_node.args[0]
@@ -283,26 +302,14 @@ def _debug_validate_partitioned_saved_outputs(
             f"expected >= num_fwd_outputs ({num_fwd_outputs})"
         )
     fw_saved = fw_outs[num_fwd_outputs:]
-    num_vc, num_no_vc, num_opaque, num_symints = _scan_saved_for_bw_counts(fw_saved)
+    saved_counts = _scan_saved_for_bw_counts(fw_saved)
+    num_vc, num_no_vc, num_opaque, num_symints = saved_counts
     fw_saved_layout = ForwardOutputLayout(
-        [
-            (FwOut.SAVED_TENSORS_VC, num_vc),
-            (FwOut.SAVED_TENSORS_NO_VC, num_no_vc),
-            (FwOut.SAVED_OPAQUE, num_opaque),
-            (FwOut.SAVED_SYMINTS, num_symints),
-        ]
+        list(zip(_SAVED_FW_OUT_SEGMENTS, saved_counts))
     )
-    for fw_seg in fw_saved_layout.segments:
-        for i, node in zip(
-            fw_saved_layout[fw_seg].indices(), fw_saved_layout.extract(fw_seg, fw_saved)
-        ):
-            actual = _classify_saved_for_bw_node(node)
-            if actual is not fw_seg:
-                raise AssertionError(
-                    f"partitioned forward saved output {i} ({node!r}) classified as "
-                    f"FwOut.{actual.name}, expected FwOut.{fw_seg.name} "
-                    f"({fw_saved_layout!r})"
-                )
+    _validate_saved_fw_segment_order(
+        fw_saved_layout, fw_saved, context="partitioned forward saved output"
+    )
 
     bw_saved_layout = BackwardInputLayout(
         [
@@ -352,34 +359,74 @@ def _debug_validate_partitioned_saved_outputs(
             if isinstance(fw_n, fx.Node):
                 fw_val = fw_n.meta.get("val")
                 bw_val = p.meta.get("val")
-                if isinstance(fw_val, torch.Tensor) and isinstance(
-                    bw_val, torch.Tensor
+                if (
+                    isinstance(fw_val, torch.Tensor)
+                    and isinstance(bw_val, torch.Tensor)
+                    and fw_val is not bw_val
                 ):
-                    if fw_val.dtype != bw_val.dtype or fw_val.ndim != bw_val.ndim:
+                    if (
+                        fw_val.dtype != bw_val.dtype
+                        or fw_val.ndim != bw_val.ndim
+                        or not all(
+                            statically_known_true(a == b)
+                            for a, b in zip(fw_val.shape, bw_val.shape)
+                        )
+                    ):
                         raise AssertionError(
                             f"partitioned saved tensor mismatch at BwIn.{bw_seg.name}[{local_i}]: "
-                            f"fw {fw_n.name!r} ({fw_val.dtype}, ndim={fw_val.ndim}) != "
-                            f"bw {p.name!r} ({bw_val.dtype}, ndim={bw_val.ndim})"
+                            f"fw {fw_n.name!r} ({fw_val.dtype}, shape={tuple(fw_val.shape)}) != "
+                            f"bw {p.name!r} ({bw_val.dtype}, shape={tuple(bw_val.shape)})"
                         )
+                elif (
+                    bw_seg is BwIn.SAVED_SYMINTS
+                    and isinstance(fw_val, py_sym_types)
+                    and isinstance(bw_val, py_sym_types)
+                    and fw_val is not bw_val
+                    and not statically_known_true(fw_val == bw_val)
+                ):
+                    raise AssertionError(
+                        f"partitioned saved SymInt mismatch at BwIn.SAVED_SYMINTS[{local_i}]: "
+                        f"fw {fw_n.name!r} ({fw_val!r}) != bw {p.name!r} ({bw_val!r})"
+                    )
+                elif (
+                    bw_seg is BwIn.SAVED_OPAQUE
+                    and fw_val is not None
+                    and bw_val is not None
+                    and fw_val is not bw_val
+                ):
+                    raise AssertionError(
+                        f"partitioned saved opaque mismatch at BwIn.SAVED_OPAQUE[{local_i}]: "
+                        f"fw {fw_n.name!r} ({fw_val!r}) != bw {p.name!r} ({bw_val!r})"
+                    )
 
     descs = fw_out_node.meta.get("desc")
-    if isinstance(descs, (list, tuple)) and len(descs) == len(fw_outs):
-        no_vc_slice = fw_saved_layout.saved_tensors_no_vc()
-        for saved_idx, d in enumerate(descs[num_fwd_outputs:]):
-            if d is None:
-                continue
-            unwrapped = d
-            while isinstance(unwrapped, _SUBCLASS_OUTPUT_WRAPPERS):
-                unwrapped = unwrapped.base
-            if isinstance(unwrapped, DummyAOTOutput):
-                continue
-            expected_cls = (
-                SavedForBackwardsNoVcCheckAOTOutput
-                if no_vc_slice.start <= saved_idx < no_vc_slice.stop
-                else SavedForBackwardsAOTOutput
+    if descs is not None:
+        if not isinstance(descs, (list, tuple)) or len(descs) != len(fw_outs):
+            got_desc = (
+                len(descs) if isinstance(descs, (list, tuple)) else type(descs).__name__
             )
-            if type(unwrapped) is not expected_cls or unwrapped.idx != saved_idx:
-                raise AssertionError(
-                    f"partitioned forward saved desc[{saved_idx}] is {d!r}, "
-                    f"expected {expected_cls.__name__}(idx={saved_idx})"
-                )
+            raise AssertionError(
+                f"partitioned forward output desc length ({got_desc}) != "
+                f"output count ({len(fw_outs)})"
+            )
+        saved_descs = descs[num_fwd_outputs:]
+        for fw_seg in fw_saved_layout.segments:
+            expected_cls = _SAVED_FW_OUT_DESC_CLS[fw_seg]
+            for saved_idx, d in zip(
+                fw_saved_layout[fw_seg].indices(),
+                fw_saved_layout.extract(fw_seg, saved_descs),
+            ):
+                if d is None:
+                    continue
+                unwrapped = _unwrap_output_desc(d)
+                if isinstance(unwrapped, DummyAOTOutput):
+                    continue
+                if (
+                    not isinstance(unwrapped, expected_cls)
+                    or type(unwrapped) is not expected_cls
+                    or unwrapped.idx != saved_idx
+                ):
+                    raise AssertionError(
+                        f"partitioned forward saved desc[{saved_idx}] is {d!r}, "
+                        f"expected {expected_cls.__name__}(idx={saved_idx})"
+                    )
