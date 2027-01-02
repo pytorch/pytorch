@@ -1,5 +1,6 @@
 import operator
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, TYPE_CHECKING, TypeAlias
 
@@ -41,6 +42,12 @@ _SYNC_OPS = (
     torch.ops.streams.wait_stream.default,
     torch.ops.streams.synchronize_event.default,
     torch.ops.streams.synchronize_device.default,
+    torch.ops.streams.synchronize_stream.default,
+)
+
+_FULL_BARRIER_OPS = (
+    torch.ops.streams.synchronize_device.default,
+    torch.ops.streams.synchronize_event.default,
     torch.ops.streams.synchronize_stream.default,
 )
 
@@ -587,6 +594,139 @@ def _update_event_passthroughs(
         ]
 
 
+@dataclass
+class _SyncForwardLiveness:
+    """State of the reverse liveness walk in _collect_sync_forward_deps."""
+
+    stream_sync_deps: dict[Node, OrderedSet[Node]] = field(default_factory=dict)
+    full_barrier_deps: dict[Node, OrderedSet[Node]] = field(default_factory=dict)
+    live_inputs: dict[Partition, dict[int, OrderedSet[Node]]] = field(
+        default_factory=lambda: {FORWARD: {}, BACKWARD: {}}
+    )
+    locations: dict[Node, OrderedSet[tuple[Partition, int]]] = field(
+        default_factory=dict
+    )
+    # (partition, stream) -> container -> getitems it is live through there.
+    live_getitems: dict[tuple[Partition, int], dict[Node, OrderedSet[Node]]] = field(
+        default_factory=dict
+    )
+    late_getitems: dict[Node, dict[Node, OrderedSet[Node]]] = field(
+        default_factory=dict
+    )
+
+    def add_live(self, node: Node, partition: Partition, stream: int) -> None:
+        stream_inputs = self.live_inputs[partition].get(stream)
+        if stream_inputs is None:
+            stream_inputs = self.live_inputs[partition][stream] = OrderedSet()
+        stream_inputs.add(node)
+        node_locations = self.locations.get(node)
+        if node_locations is None:
+            node_locations = self.locations[node] = OrderedSet()
+        node_locations.add((partition, stream))
+
+    def record_late_getitems(
+        self, sync: Node, locations_to_record: list[tuple[Partition, int]]
+    ) -> None:
+        # Every container in live_getitems at a location is also live there,
+        # so these are all deps of the sync.
+        for location in locations_to_record:
+            for container, getitems in self.live_getitems.get(
+                location, _EMPTY_GETITEMS
+            ).items():
+                self.late_getitems.setdefault(sync, {}).setdefault(
+                    container, OrderedSet()
+                ).update(getitems)
+
+    def end_liveness(
+        self, node: Node
+    ) -> tuple[
+        Iterable[tuple[Partition, int]],
+        dict[tuple[Partition, int], OrderedSet[Node]] | None,
+    ]:
+        """Remove node from the live sets, since its definition is reached.
+
+        Returns the locations it was live at and, per location, the getitems
+        it was live through as a container.
+        """
+        # Reaching a node's definition ends its liveness. A sync's control_deps is
+        # inserted at the sync, so a dep whose definition site is below that point
+        # would be referenced before it has been defined. Applies to every node
+        # kind, not just call_function: get_attr tensor constants are materialized
+        # next to their first user, which can be after the sync.
+        inherited_locations = self.locations.pop(node, _EMPTY_LOCATIONS)
+        # A getitem that is itself a container passes its own getitems on to
+        # its container, so lookups don't have to recurse.
+        own_getitems: dict[tuple[Partition, int], OrderedSet[Node]] | None = None
+        for partition, stream in inherited_locations:
+            self.live_inputs[partition][stream].discard(node)
+            by_container = self.live_getitems.get((partition, stream))
+            getitems = by_container.pop(node, None) if by_container else None
+            if getitems:
+                if own_getitems is None:
+                    own_getitems = {}
+                own_getitems[(partition, stream)] = getitems
+        return inherited_locations, own_getitems
+
+    def record_sync_deps(self, node: Node) -> None:
+        """Record the live values that the sync op node must order before it."""
+        if node.target in _FULL_BARRIER_OPS:
+            deps = OrderedSet(
+                dep
+                for stream_inputs in self.live_inputs[is_bwd_node(node)].values()
+                for dep in stream_inputs
+            )
+            if deps:
+                self.full_barrier_deps[node] = deps
+                partition = is_bwd_node(node)
+                self.record_late_getitems(
+                    node, [loc for loc in self.live_getitems if loc[0] == partition]
+                )
+        elif node.target is torch.ops.streams.wait_stream.default:
+            waiting_stream: int = node.args[0]  # type: ignore[assignment]
+            deps = self.live_inputs[is_bwd_node(node)].get(waiting_stream)
+            if deps:
+                self.stream_sync_deps[node] = deps.copy()
+                self.record_late_getitems(node, [(is_bwd_node(node), waiting_stream)])
+        elif node.target is torch.ops.streams.wait_event.default:
+            waiting_stream: int = node.args[1]  # type: ignore[assignment]
+            deps = self.live_inputs[is_bwd_node(node)].get(waiting_stream, ())
+            graph_inputs = OrderedSet(dep for dep in deps if dep.op == "placeholder")
+            if graph_inputs:
+                self.stream_sync_deps[node] = graph_inputs
+
+    def add_inputs_live(
+        self,
+        node: Node,
+        inherited_locations: Iterable[tuple[Partition, int]],
+        own_getitems: dict[tuple[Partition, int], OrderedSet[Node]] | None,
+    ) -> None:
+        """Make node's inputs live at its live locations and on its own stream."""
+        execution_stream = get_stream(node)
+        if execution_stream is None:
+            execution_stream = 0
+        target_locations = OrderedSet(
+            (*inherited_locations, (is_bwd_node(node), execution_stream))
+        )
+
+        is_getitem = node.target is operator.getitem
+
+        def _collect(n: Node) -> Node:
+            if "val" in n.meta:
+                for partition, stream in target_locations:
+                    self.add_live(n, partition, stream)
+                    if is_getitem and n is node.args[0]:
+                        getitems = self.live_getitems.setdefault(
+                            (partition, stream), {}
+                        ).setdefault(n, OrderedSet())
+                        getitems.add(node)
+                        if own_getitems:
+                            getitems.update(own_getitems.get((partition, stream), ()))
+            return n
+
+        map_arg(node.args, _collect)
+        map_arg(node.kwargs, _collect)
+
+
 def _collect_sync_forward_deps(
     graph: torch.fx.Graph,
 ) -> tuple[
@@ -607,125 +747,20 @@ def _collect_sync_forward_deps(
     but an earlier sync may move one in front of itself and rewire its
     consumers, and the later sync then has to thread that getitem's passthrough.
     """
-    stream_sync_deps: dict[Node, OrderedSet[Node]] = {}
-    full_barrier_deps: dict[Node, OrderedSet[Node]] = {}
-    live_inputs: dict[Partition, dict[int, OrderedSet[Node]]] = {
-        FORWARD: {},
-        BACKWARD: {},
-    }
-    locations: dict[Node, OrderedSet[tuple[Partition, int]]] = {}
-    # (partition, stream) -> container -> getitems it is live through there.
-    live_getitems: dict[tuple[Partition, int], dict[Node, OrderedSet[Node]]] = {}
-    late_getitems: dict[Node, dict[Node, OrderedSet[Node]]] = {}
-    full_barriers = (
-        torch.ops.streams.synchronize_device.default,
-        torch.ops.streams.synchronize_event.default,
-        torch.ops.streams.synchronize_stream.default,
-    )
-
-    def _add_live(node: Node, partition: Partition, stream: int) -> None:
-        stream_inputs = live_inputs[partition].get(stream)
-        if stream_inputs is None:
-            stream_inputs = live_inputs[partition][stream] = OrderedSet()
-        stream_inputs.add(node)
-        node_locations = locations.get(node)
-        if node_locations is None:
-            node_locations = locations[node] = OrderedSet()
-        node_locations.add((partition, stream))
-
-    def _record_late_getitems(
-        sync: Node, locations_to_record: list[tuple[Partition, int]]
-    ) -> None:
-        # Every container in live_getitems at a location is also live there,
-        # so these are all deps of the sync.
-        for location in locations_to_record:
-            for container, getitems in live_getitems.get(
-                location, _EMPTY_GETITEMS
-            ).items():
-                late_getitems.setdefault(sync, {}).setdefault(
-                    container, OrderedSet()
-                ).update(getitems)
-
+    liveness = _SyncForwardLiveness()
     for node in reversed(graph.nodes):
-        # Reaching a node's definition ends its liveness. A sync's control_deps is
-        # inserted at the sync, so a dep whose definition site is below that point
-        # would be referenced before it has been defined. Applies to every node
-        # kind, not just call_function: get_attr tensor constants are materialized
-        # next to their first user, which can be after the sync.
-        inherited_locations = locations.pop(node, _EMPTY_LOCATIONS)
-        # A getitem that is itself a container passes its own getitems on to
-        # its container, so lookups don't have to recurse.
-        own_getitems: dict[tuple[Partition, int], OrderedSet[Node]] | None = None
-        for partition, stream in inherited_locations:
-            live_inputs[partition][stream].discard(node)
-            by_container = live_getitems.get((partition, stream))
-            getitems = by_container.pop(node, None) if by_container else None
-            if getitems:
-                if own_getitems is None:
-                    own_getitems = {}
-                own_getitems[(partition, stream)] = getitems
-
-        if node.op == "call_function" and node.target in full_barriers:
-            deps = OrderedSet(
-                dep
-                for stream_inputs in live_inputs[is_bwd_node(node)].values()
-                for dep in stream_inputs
-            )
-            if deps:
-                full_barrier_deps[node] = deps
-                partition = is_bwd_node(node)
-                _record_late_getitems(
-                    node, [loc for loc in live_getitems if loc[0] == partition]
-                )
+        inherited_locations, own_getitems = liveness.end_liveness(node)
+        if node.op != "call_function":
             continue
-        if (
-            node.op == "call_function"
-            and node.target is torch.ops.streams.wait_stream.default
-        ):
-            waiting_stream: int = node.args[0]  # type: ignore[assignment]
-            deps = live_inputs[is_bwd_node(node)].get(waiting_stream)
-            if deps:
-                stream_sync_deps[node] = deps.copy()
-                _record_late_getitems(node, [(is_bwd_node(node), waiting_stream)])
-            continue
-        if (
-            node.op == "call_function"
-            and node.target is torch.ops.streams.wait_event.default
-        ):
-            waiting_stream: int = node.args[1]  # type: ignore[assignment]
-            deps = live_inputs[is_bwd_node(node)].get(waiting_stream, ())
-            graph_inputs = OrderedSet(dep for dep in deps if dep.op == "placeholder")
-            if graph_inputs:
-                stream_sync_deps[node] = graph_inputs
-            continue
-        if node.op != "call_function" or node.target in _SYNC_OPS:
-            continue
-
-        execution_stream = get_stream(node)
-        if execution_stream is None:
-            execution_stream = 0
-        target_locations = OrderedSet(
-            (*inherited_locations, (is_bwd_node(node), execution_stream))
-        )
-
-        is_getitem = node.target is operator.getitem
-
-        def _collect(n: Node) -> Node:
-            if "val" in n.meta:
-                for partition, stream in target_locations:
-                    _add_live(n, partition, stream)
-                    if is_getitem and n is node.args[0]:
-                        getitems = live_getitems.setdefault(
-                            (partition, stream), {}
-                        ).setdefault(n, OrderedSet())
-                        getitems.add(node)
-                        if own_getitems:
-                            getitems.update(own_getitems.get((partition, stream), ()))
-            return n
-
-        map_arg(node.args, _collect)
-        map_arg(node.kwargs, _collect)
-    return stream_sync_deps, full_barrier_deps, late_getitems
+        if node.target in _SYNC_OPS:
+            liveness.record_sync_deps(node)
+        else:
+            liveness.add_inputs_live(node, inherited_locations, own_getitems)
+    return (
+        liveness.stream_sync_deps,
+        liveness.full_barrier_deps,
+        liveness.late_getitems,
+    )
 
 
 def _collect_full_barrier_deps(
