@@ -11,7 +11,7 @@ import operator
 import types
 import typing
 from collections import defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, Never, Optional, Protocol, TYPE_CHECKING, Union
 
 import sympy
@@ -434,9 +434,11 @@ def generate_ttir(
     kernel: "TritonKernelType",
     kwargs: dict[str, Any],
     tma_descriptor_metadata: TMADescriptorMetadata,
+    debug: bool = False,
 ) -> tuple["TritonIRModule", list[str]]:
     """
-    Uses Triton's internal code generation to create TTIR
+    Uses Triton's internal code generation to create TTIR. With ``debug``, the
+    TTIR keeps the kernel's ``tl.device_assert`` calls, as Inductor's compile does.
     """
     import sympy
     import triton
@@ -470,7 +472,10 @@ def generate_ttir(
     context = triton._C.libtriton.ir.context()
     target = triton.runtime.driver.active.get_current_target()
     backend = triton.compiler.compiler.make_backend(target)
-    options = backend.parse_options({})
+    # Without sanitize_overflow, which would add asserts the kernel did not write.
+    options = backend.parse_options(
+        {"debug": True, "sanitize_overflow": False} if debug else {}
+    )
 
     # ignore backend-specific kwargs same way as in the native Triton code
     # https://github.com/triton-lang/triton/blob/a6bb57d6285e723c58e87dd7cba263db6efff789/python/triton/runtime/jit.py#L594-L596
@@ -1441,6 +1446,229 @@ def analyze_kernel_access(
     can_fuse_epilogue = _decide_can_fuse_epilogue()
 
     return TensorAccesses(read_writes=read_writes, can_fuse_epilogue=can_fuse_epilogue)
+
+
+_TTIR_MEMORY_READ_OPS = frozenset(
+    (
+        "tt.load",
+        "tt.atomic_rmw",
+        "tt.atomic_cas",
+        "tt.descriptor_load",
+        "tt.descriptor_gather",
+        "tt.experimental_descriptor_load",
+    )
+)
+
+
+def _ttir_address_operands(name: str, operands: list[int]) -> list[int]:
+    """The operands of a memory op that select the addresses it accesses."""
+    if name in ("tt.load", "tt.store", "tt.atomic_rmw", "tt.atomic_cas"):
+        return operands[:1]
+    if name.startswith(("tt.descriptor_", "tt.experimental_descriptor_")):
+        if name.endswith(("_store", "_reduce")):
+            # (desc, src, *indices)
+            return operands[:1] + operands[2:]
+        if name.endswith("_scatter"):
+            # (desc, x_offsets, y_offset, src)
+            return operands[:-1]
+        return operands
+    return []
+
+
+@dataclasses.dataclass
+class _TTIROp:
+    name: str
+    operands: list[int]
+    results: list[int]
+    # The block ids of each region.
+    regions: list[list[int]]
+    callee: str | None
+    sym_name: str | None
+    block: int | None
+    func: str | None = None
+
+
+def ttir_needs_real_inputs(ttir_module: "TritonIRModule") -> bool:
+    """Whether a kernel can fault when it runs on generated inputs: it has a device
+    assert, or it reads or writes an address computed from data it loaded, directly
+    or through a loop bound or a branch condition.
+
+    Inductor tunes kernels at compile time on generated inputs, which need not hold
+    the data such a kernel indexes with.
+    """
+    ops: list[_TTIROp] = []
+    block_ops: dict[int, list[_TTIROp]] = defaultdict(list)
+    block_args: dict[int, list[int]] = {}
+    region_blocks: dict[int, list[int]] = defaultdict(list)
+    block_region: dict[int, int] = {}
+    func_ops: dict[str, list[_TTIROp]] = {}
+    pending: list[_TTIROp] = []
+
+    def collect(op: "TritonIROperation") -> None:
+        name = op.get_name()
+        if name == "builtin.module":
+            return
+        block = op.get_block()
+        if block is not None and block.id() not in block_args:
+            block_args[block.id()] = [
+                block.get_argument(i).id() for i in range(block.get_num_arguments())
+            ]
+            region = block.get_parent()
+            if region is not None:
+                region_blocks[region.id()].append(block.id())
+                block_region[block.id()] = region.id()
+        # The walk is post-order, so the blocks of this op's regions are known.
+        ir_op = _TTIROp(
+            name,
+            [op.get_operand(i).id() for i in range(op.get_num_operands())],
+            [op.get_result(i).id() for i in range(op.get_num_results())],
+            [region_blocks[op.get_region(i).id()] for i in range(op.get_num_regions())],
+            op.get_flat_symbol_ref_attr("callee") if name == "tt.call" else None,
+            op.get_str_attr("sym_name") if name == "tt.func" else None,
+            block.id() if block is not None else None,
+        )
+        ops.append(ir_op)
+        if block is not None:
+            block_ops[block.id()].append(ir_op)
+        # Post-order: a function's ops come right before the function.
+        if name == "tt.func":
+            func_name = ir_op.sym_name or ""
+            for body_op in pending:
+                body_op.func = func_name
+            func_ops[func_name] = pending.copy()
+            pending.clear()
+        else:
+            pending.append(ir_op)
+
+    ttir_module.walk(collect)
+
+    def terminator_operands(block: int) -> list[int]:
+        return block_ops[block][-1].operands if block_ops[block] else []
+
+    funcs = {op.sym_name: op for op in ops if op.name == "tt.func"}
+    # Values derived from loaded data.
+    loaded: set[int] = set()
+    changed = True
+
+    def mark(values: Iterable[int], cond: bool = True) -> None:
+        nonlocal changed
+        if cond:
+            for value in values:
+                if value not in loaded:
+                    loaded.add(value)
+                    changed = True
+
+    def any_loaded(values: Iterable[int]) -> bool:
+        return any(value in loaded for value in values)
+
+    def loaded_branch(func: str | None) -> bool:
+        return func in func_ops and any(
+            op.name.startswith("cf.") and any_loaded(op.operands)
+            for op in func_ops[func]
+        )
+
+    while changed:
+        changed = False
+        for op in ops:
+            if op.name == "tt.func":
+                continue
+            if op.name in _TTIR_MEMORY_READ_OPS:
+                mark(op.results)
+            if op.name == "scf.for":
+                # operands: (lb, ub, step, *inits); block args: (iv, *iter_args)
+                (body,) = op.regions[0]
+                iv, *iter_args = block_args[body]
+                inits = op.operands[3:]
+                yields = terminator_operands(body)
+                # A loaded loop bound decides every value the loop computes.
+                bounds = any_loaded(op.operands[:3])
+                mark([iv], bounds)
+                for i, arg in enumerate(iter_args):
+                    mark([arg], bounds or any_loaded((inits[i], yields[i])))
+                for i, result in enumerate(op.results):
+                    mark([result], iter_args[i] in loaded)
+            elif op.name == "scf.while":
+                (before,), (after,) = op.regions
+                cond, *forwarded = terminator_operands(before)
+                yields = terminator_operands(after)
+                control = cond in loaded
+                for i, arg in enumerate(block_args[before]):
+                    mark([arg], control or any_loaded((op.operands[i], yields[i])))
+                for i, arg in enumerate(block_args[after]):
+                    mark([arg], control or forwarded[i] in loaded)
+                for i, result in enumerate(op.results):
+                    mark([result], control or forwarded[i] in loaded)
+            elif op.name == "scf.if":
+                control = op.operands[0] in loaded
+                branch_yields = [
+                    terminator_operands(block)
+                    for region in op.regions
+                    for block in region
+                ]
+                for i, result in enumerate(op.results):
+                    mark(
+                        [result],
+                        control or any(y[i] in loaded for y in branch_yields),
+                    )
+            elif op.name.startswith("cf."):
+                # An unstructured branch, as for an `if` with a `return`. Its
+                # operands, the condition included, decide the arguments of every
+                # block it can reach in the region; the entry block has none.
+                if op.block is not None and any_loaded(op.operands):
+                    _, *successors = region_blocks[block_region[op.block]]
+                    for block in successors:
+                        mark(block_args[block])
+            elif op.name == "tt.call" and op.callee in funcs:
+                body_blocks = funcs[op.callee].regions[0]
+                for param, arg in zip(block_args[body_blocks[0]], op.operands):
+                    mark([param], arg in loaded)
+                returns = [
+                    terminator_operands(block)
+                    for block in body_blocks
+                    if block_ops[block] and block_ops[block][-1].name == "tt.return"
+                ]
+                # A loaded branch condition decides which return the call takes.
+                control = loaded_branch(op.callee)
+                for i, result in enumerate(op.results):
+                    mark([result], control or any(r[i] in loaded for r in returns))
+            elif op.regions:
+                inputs = any_loaded(op.operands)
+                blocks = [block for region in op.regions for block in region]
+                for block in blocks:
+                    mark(block_args[block], inputs)
+                mark(
+                    op.results,
+                    inputs or any(any_loaded(terminator_operands(b)) for b in blocks),
+                )
+            else:
+                mark(op.results, any_loaded(op.operands))
+
+    return any(
+        op.name == "tt.assert"
+        or any_loaded(_ttir_address_operands(op.name, op.operands))
+        for op in ops
+    )
+
+
+def identify_needs_real_inputs(
+    kernel: "TritonKernelType",
+    kwargs: dict[str, Any],
+    tma_descriptor_metadata: TMADescriptorMetadata,
+) -> bool:
+    """Whether ``kernel`` can fault on the generated inputs of compile-time
+    autotuning: see ``ttir_needs_real_inputs``. True if the analysis fails."""
+    try:
+        ttir_module, _ = generate_ttir(
+            kernel, kwargs, tma_descriptor_metadata, debug=True
+        )
+        return ttir_needs_real_inputs(ttir_module)
+    except Exception:
+        log.warning(
+            "Encountered an exception in identify_needs_real_inputs, assuming the "
+            "kernel cannot run on generated inputs",
+            exc_info=True,
+        )
+        return True
 
 
 def identify_accessed_tensors(
