@@ -121,10 +121,44 @@ macro(caffe2_update_option variable value)
   if(CAFFE2_CMAKE_BUILDING_WITH_MAIN_REPO)
     get_property(__help_string CACHE ${variable} PROPERTY HELPSTRING)
     set(${variable} ${value} CACHE BOOL "${__help_string}" FORCE)
+    # the write keeps the entry's help string, so the result is
+    # indistinguishable from a ccmake / cmake-gui edit by help string
+    # alone. stamp the settled value so the next configure can tell the
+    # fallback's write from the user's hand (see
+    # pytorch_record_explicit_request). downstream consumers of the
+    # installed utils.cmake get the plain-variable branch only, which
+    # never touches the cache.
+    set(_${variable}_LAST_SEEN "${value}" CACHE INTERNAL
+        "value ${variable} settled on" FORCE)
   else()
     set(${variable} ${value})
   endif()
 endmacro()
+
+
+##############################################################################
+# the option wrappers that record explicit requests (pytorch_option,
+# pytorch_dependent_option, pytorch_record_explicit_request) live in
+# cmake/ExplicitRequests.cmake: they are main-repo only and are not
+# installed with this file. pytorch_guard_explicit_request() below is the
+# one installed piece, because the installed cuda.cmake / xpu.cmake /
+# LoadHIP.cmake fallback sites call it
+
+##############################################################################
+# error out when an option recorded with pytorch_record_explicit_request()
+# was asked for but cannot be provided, instead of quietly building without
+# it. <feature> names the feature for the message, <reason> completes
+# "but <reason>", leftover args are the advice for fixing or taking back
+# the request
+function(pytorch_guard_explicit_request option feature reason)
+  if(_${option}_EXPLICITLY_SET AND ${option})
+    string(JOIN " " _advice "${ARGN}")
+    message(FATAL_ERROR
+      "PyTorch: ${feature} was explicitly requested (${option}=1) but ${reason}. "
+      "${_advice} "
+      "If you want to build without ${feature}, please set ${option}=0.")
+  endif()
+endfunction()
 
 
 ##############################################################################
