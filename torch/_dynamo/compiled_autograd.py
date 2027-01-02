@@ -309,6 +309,35 @@ class AutogradCompilerInstance:
         # that tracing is happening, which is needed to prevent hashing symints
         self.stack.enter_context(enable_python_dispatcher())
 
+        self._bind_fake_inputs(inputs, args_proxy, inputs_origins)
+        sym_sizes = self._bind_sizes(sizes, sizes_origins)
+        self._bind_scalars(scalars, scalars_origins)
+
+        # TODO(jansel): are all these modes needed?
+        self.stack.enter_context(self.fake_tensor_mode)
+        self.stack.enter_context(self.proxy_mode)
+        self.stack.enter_context(disable_autocast_cache())
+        # Needed to make sure we don't accidentally specialize any symbols
+        if self.fake_tensor_mode.shape_env is None:
+            raise AssertionError("fake_tensor_mode.shape_env must not be None")
+        env = self.fake_tensor_mode.shape_env
+        self.stack.enter_context(
+            torch.fx.experimental.symbolic_shapes._suppress_guards(env)
+        )
+        # pyrefly: ignore [bad-return]
+        return (
+            str(CompileContext.current_compile_id()),
+            inputs,
+            sym_sizes,
+            scalars,  # type: ignore[return-value]
+        )
+
+    def _bind_fake_inputs(
+        self,
+        inputs: list[torch.Tensor],
+        args_proxy: "Proxy",
+        inputs_origins: list[tuple[int, str]],
+    ) -> None:
         # tensor inputs to fake tensors
         x = inputs[0]  # mypy will complain about unbound x
         try:
@@ -320,6 +349,9 @@ class AutogradCompilerInstance:
             ) from e
         self.bind_objects_to_proxies(inputs, args_proxy, inputs_origins)
 
+    def _bind_sizes(
+        self, sizes: list[int], sizes_origins: list[tuple[int, str]]
+    ) -> list[IntLikeType]:
         # size inputs to symints
         sym_sizes = [
             self.shape_env.create_unspecified_symint_and_symbol(
@@ -343,8 +375,14 @@ class AutogradCompilerInstance:
             )
             if not isinstance(symint, int):
                 self.symnode_proxy_lookup[symint.node] = proxies[i]
-        proxies = self.bind_objects_to_proxies(sym_sizes, proxies, sizes_origins)
+        self.bind_objects_to_proxies(sym_sizes, proxies, sizes_origins)
+        return sym_sizes
 
+    def _bind_scalars(
+        self,
+        scalars: list[IntLikeType | FloatLikeType],
+        scalars_origins: list[tuple[int, str]],
+    ) -> None:
         for idx, val in enumerate(scalars):
             source = self.source("scalars", idx)
             if isinstance(val, int):
@@ -368,25 +406,6 @@ class AutogradCompilerInstance:
         self.bind_objects_to_proxies(scalars, self.scalars_proxy, scalars_origins)
         for i, symval in enumerate(scalars):
             self.symnode_proxy_lookup[symval.node] = self.scalars_proxy[i]  # type: ignore[union-attr]
-
-        # TODO(jansel): are all these modes needed?
-        self.stack.enter_context(self.fake_tensor_mode)
-        self.stack.enter_context(self.proxy_mode)
-        self.stack.enter_context(disable_autocast_cache())
-        # Needed to make sure we don't accidentally specialize any symbols
-        if self.fake_tensor_mode.shape_env is None:
-            raise AssertionError("fake_tensor_mode.shape_env must not be None")
-        env = self.fake_tensor_mode.shape_env
-        self.stack.enter_context(
-            torch.fx.experimental.symbolic_shapes._suppress_guards(env)
-        )
-        # pyrefly: ignore [bad-return]
-        return (
-            str(CompileContext.current_compile_id()),
-            inputs,
-            sym_sizes,
-            scalars,  # type: ignore[return-value]
-        )
 
     def log_compile_reasons(
         self,
