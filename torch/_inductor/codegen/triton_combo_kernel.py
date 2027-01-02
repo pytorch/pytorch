@@ -955,11 +955,23 @@ class ComboKernel(Kernel):
         for i, sub in enumerate(self.sub_kernels):
             self.min_x_blocks_sub_kernel(sub, i)
         self.select_dispatch_strategy()
+        # Sub-kernels share ks* args: each must prove int32 safe.
+        ks_fit_int32 = all(
+            sub_kernel._can_use_32bit_ks_args(signature)
+            for sub_kernel in self.sub_kernels
+        )
+        if ks_fit_int32:
+            for sub_kernel in self.sub_kernels:
+                sub_kernel._ks_fit_int32_proven = True
+
         triton_meta: TritonMeta = cast(
             TritonMeta,
             {
                 "signature": signature_to_meta(
-                    signature, size_dtype=size_dtype, argdefs=argdefs
+                    signature,
+                    size_dtype=size_dtype,
+                    argdefs=argdefs,
+                    ks_fit_int32=ks_fit_int32,
                 ),
                 "device": triton_meta_device_props(
                     V.graph.get_current_device_or_throw()
