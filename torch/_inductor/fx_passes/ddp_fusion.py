@@ -472,6 +472,19 @@ def _bucket_size_fusion(
         count = 0
 
 
+def _all_reduce_fusion_key(node: fx.Node) -> tuple[Any, ...]:
+    reduce_op = node.args[1] if len(node.args) > 1 else node.kwargs.get("reduce_op")
+    group_name = node.args[2] if len(node.args) > 2 else node.kwargs.get("group_name")
+    if isinstance(group_name, fx.Node):
+        pg = group_name.meta.get("val")
+        group_key: Any = getattr(pg, "group_name", ("node", id(group_name)))
+    else:
+        group_key = group_name
+    tensor_meta = node.meta.get("tensor_meta")
+    dtype = getattr(tensor_meta, "dtype", None)
+    return (node.target, reduce_op if isinstance(reduce_op, str) else repr(reduce_op), group_key, dtype, collective_config_key(node))
+
+
 def _fuse_ddp_communication(
     graph: fx.Graph, algorithm_fn: Callable[..., Any], fusion_fn: Callable[..., Any]
 ) -> None:
@@ -509,10 +522,10 @@ def _fuse_ddp_communication(
     comm_blocks = get_all_comm_blocks(graph, ops, comm_filter=ddp_reducer_filter)
     node_indices = {node: i for i, node in enumerate(graph.nodes)}
 
-    # Only fuse collectives with the same configuration.
+    # Only fuse collectives that agree on op/reduce_op/group/dtype/config.
     blocks_by_config: dict[Any, list[CommBlock]] = collections.defaultdict(list)
     for block in comm_blocks:
-        blocks_by_config[collective_config_key(block.comm_node)].append(block)
+        blocks_by_config[_all_reduce_fusion_key(block.comm_node)].append(block)
     for config_blocks in blocks_by_config.values():
         for block in algorithm_fn(graph, config_blocks):
             fusion_fn(graph, block, node_indices)
