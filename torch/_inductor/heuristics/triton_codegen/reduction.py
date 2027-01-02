@@ -1154,6 +1154,44 @@ class ROCmReductionHeuristic(ReductionHeuristic):
 class XPUReductionHeuristic(ReductionHeuristic):
     """Reduction configs for XPU devices."""
 
+    def get_split_scan_configs(
+        self,
+        *,
+        size_hints: dict[str, int],
+        inductor_meta: dict[str, Any],
+        triton_meta: dict[str, Any],
+    ) -> list[Config]:
+        """Try larger blocks to reduce cross-block look-back work on long scans."""
+        from torch._inductor.runtime.triton_heuristics import triton_config_reduction
+
+        configs = super().get_split_scan_configs(
+            size_hints=size_hints,
+            inductor_meta=inductor_meta,
+            triton_meta=triton_meta,
+        )
+        minimum = inductor_meta.get("min_split_scan_rblock", 256)
+        length = size_hints["r0_"]
+        if not configs or length < 4096:
+            return configs
+
+        existing = {
+            (cfg.kwargs["R0_BLOCK"], cfg.num_warps)
+            for cfg in configs
+            if cfg is not None
+        }
+        for block, warps in ((4096, 8), (8192, 16), (16384, 8)):
+            if minimum <= block <= length and (block, warps) not in existing:
+                configs.append(
+                    triton_config_reduction(
+                        size_hints,
+                        1,
+                        block,
+                        num_warps=warps,
+                        warp_size=triton_meta["device"].warp_size_or_default,
+                    )
+                )
+        return configs
+
     def _get_inner_extra_configs(self, make_config, register_intensive):
         # We see performance regression on xpu in some models because the
         # default INNER config lacks a high-num_warps candidate. Add one back
