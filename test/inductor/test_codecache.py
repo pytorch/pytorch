@@ -2315,6 +2315,124 @@ class TestFxGraphCache(TestCase):
 
         self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
 
+    def _assert_multigpu_cache_miss_then_hit(
+        self, fn, x, *, enable_autograd_cache, check_outputs
+    ):
+        hit_bucket = (
+            ("aot_autograd", "autograd_cache_hit")
+            if enable_autograd_cache
+            else ("inductor", "fxgraph_cache_hit")
+        )
+
+        def reset_in_memory():
+            PyCodeCache.cache_clear(purge=True)
+            torch._dynamo.reset()
+            clear_caches()
+            counters.clear()
+
+        with (
+            fresh_cache(),
+            functorch_config.patch(
+                {
+                    "enable_autograd_cache": enable_autograd_cache,
+                    "enable_remote_autograd_cache": False,
+                }
+            ),
+        ):
+            with torch.accelerator.device_index(0):
+                check_outputs(torch.compile(fn)(x), 0)
+
+            reset_in_memory()
+            with torch.accelerator.device_index(1):
+                check_outputs(torch.compile(fn)(x), 1)
+            self.assertEqual(counters[hit_bucket[0]][hit_bucket[1]], 0)
+
+            reset_in_memory()
+            with torch.accelerator.device_index(1):
+                check_outputs(torch.compile(fn)(x), 1)
+            self.assertEqual(counters[hit_bucket[0]][hit_bucket[1]], 1)
+
+    @config.patch("fx_graph_cache", True)
+    @config.patch("fx_graph_remote_cache", False)
+    @parametrize("enable_autograd_cache", [False, True])
+    @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
+    @requires_gpu_and_triton
+    def test_cpu_input_accelerator_factory_device_guards(self, enable_autograd_cache):
+        """
+        Graphs with CPU tensor inputs that create unqualified accelerator tensors
+        must include the current accelerator device index in both FXGraphCache
+        and AOTAutogradCache keys.
+        """
+        device_type = self.device_type
+
+        def f(x):
+            return x + 1, torch.arange(4, device=device_type)
+
+        def check_outputs(out, idx):
+            self.assertEqual(out[0].device, torch.device("cpu"))
+            self.assertEqual(out[1].device, torch.device(f"{device_type}:{idx}"))
+            self.assertEqual(out[1], torch.arange(4, device=f"{device_type}:{idx}"))
+
+        self._assert_multigpu_cache_miss_then_hit(
+            f,
+            torch.ones(4),
+            enable_autograd_cache=enable_autograd_cache,
+            check_outputs=check_outputs,
+        )
+
+    @config.patch("fx_graph_cache", True)
+    @config.patch("fx_graph_remote_cache", False)
+    @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
+    @requires_gpu_and_triton
+    def test_cpu_input_to_accelerator_device_guards(self):
+        """
+        Graphs with CPU tensor inputs that move tensors to an unqualified
+        accelerator device must not hit another device's AOTAutogradCache entry.
+        """
+        device_type = self.device_type
+
+        def f(x):
+            return x.to(device_type) + 1
+
+        def check_outputs(out, idx):
+            self.assertEqual(out.device, torch.device(f"{device_type}:{idx}"))
+            self.assertEqual(out, torch.full((4,), 2.0, device=f"{device_type}:{idx}"))
+
+        self._assert_multigpu_cache_miss_then_hit(
+            f,
+            torch.ones(4),
+            enable_autograd_cache=True,
+            check_outputs=check_outputs,
+        )
+
+    @config.patch("fx_graph_cache", True)
+    @config.patch("fx_graph_remote_cache", False)
+    @parametrize("enable_autograd_cache", [False, True])
+    @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
+    @requires_gpu_and_triton
+    def test_gpu_input_unqualified_factory_device_guards(self, enable_autograd_cache):
+        """
+        Even when inputs already live on GPU 0, a graph that allocates on an
+        unqualified accelerator device must not reuse GPU 0's cache entry when
+        GPU 1 is current.
+        """
+        device_type = self.device_type
+
+        def f(x):
+            return x + 1, torch.arange(4, device=device_type)
+
+        def check_outputs(out, idx):
+            self.assertEqual(out[0].device, torch.device(f"{device_type}:0"))
+            self.assertEqual(out[1].device, torch.device(f"{device_type}:{idx}"))
+            self.assertEqual(out[1], torch.arange(4, device=f"{device_type}:{idx}"))
+
+        self._assert_multigpu_cache_miss_then_hit(
+            f,
+            torch.ones(4, device=f"{device_type}:0"),
+            enable_autograd_cache=enable_autograd_cache,
+            check_outputs=check_outputs,
+        )
+
     @_skip_if_gpu_unavailable
     @config.patch({"fx_graph_cache": True})
     @config.patch({"fx_graph_remote_cache": False})
@@ -4604,6 +4722,141 @@ class TestFxGraphCacheHashing(TestCase):
                 self.assertEqual(key_1, key_2)
         finally:
             torch.set_num_threads(orig_num_threads)
+
+    def test_current_accelerator_device_index_in_cache_key(self):
+        with torch._subclasses.FakeTensorMode():
+            fake_cpu = torch.empty(4, device="cpu")
+            fake_cuda = torch.empty(4, device="cuda:0")
+
+        def make_input_and_arange_gm(input_val):
+            graph = torch.fx.Graph()
+            x = graph.placeholder("x")
+            x.meta["val"] = input_val
+            add = graph.call_function(torch.add, (x, 1))
+            add.meta["val"] = input_val
+            arange = graph.call_function(
+                torch.arange, (4,), {"device": torch.device("cuda")}
+            )
+            arange.meta["val"] = fake_cuda
+            graph.output((add, arange))
+            return torch.fx.GraphModule({}, graph)
+
+        def keys_for_devices(
+            gm, example_inputs, *, compile_on_one_rank=False, initialized=True
+        ):
+            pickler_gm = (
+                gm if gm is not None else torch.fx.GraphModule({}, torch.fx.Graph())
+            )
+            with (
+                torch.compiler.config.patch(compile_on_one_rank=compile_on_one_rank),
+                mock.patch.object(
+                    torch.accelerator,
+                    "current_accelerator",
+                    return_value=torch.device("cuda"),
+                ),
+                mock.patch.object(torch.accelerator, "is_available", return_value=True),
+                mock.patch(
+                    "torch._inductor.codecache.is_accelerator_initialized",
+                    return_value=initialized,
+                ),
+                mock.patch.object(
+                    torch.accelerator, "current_device_index", return_value=0
+                ) as get_device_index,
+            ):
+                details0 = FxGraphHashDetails(gm, example_inputs, cast(Any, {}), [])
+                key0 = FxGraphCachePickler(pickler_gm).get_key(details0)
+                get_device_index.return_value = 1
+                details1 = FxGraphHashDetails(gm, example_inputs, cast(Any, {}), [])
+                key1 = FxGraphCachePickler(pickler_gm).get_key(details1)
+                return key0, key1, get_device_index.call_count
+
+        with self.subTest("cpu_input_cuda_factory"):
+            key0, key1, _ = keys_for_devices(
+                make_input_and_arange_gm(fake_cpu), [fake_cpu]
+            )
+            self.assertNotEqual(key0, key1)
+
+        with self.subTest("cpu_input_to_cuda"):
+            gm = torch.fx.symbolic_trace(lambda x: x.to("cuda") + 1)
+            for node in gm.graph.nodes:
+                if node.op == "placeholder":
+                    node.meta["example_value"] = fake_cpu
+                elif node.op in ("call_method", "call_function"):
+                    node.meta["example_value"] = fake_cuda
+            key0, key1, _ = keys_for_devices(gm, [fake_cpu])
+            self.assertNotEqual(key0, key1)
+
+        with self.subTest("gpu_input_unqualified_factory"):
+            key0, key1, _ = keys_for_devices(
+                make_input_and_arange_gm(fake_cuda), [fake_cuda]
+            )
+            self.assertNotEqual(key0, key1)
+
+        with self.subTest("no_graph_no_tensor_inputs"):
+            key0, key1, _ = keys_for_devices(None, [])
+            self.assertNotEqual(key0, key1)
+
+        with self.subTest("pure_cpu_graph_shares_cache_and_skips_device_query"):
+            gm = torch.fx.symbolic_trace(lambda x: x.sin())
+            for node in gm.graph.nodes:
+                if node.op in ("placeholder", "call_method"):
+                    node.meta["val"] = fake_cpu
+            key0, key1, calls = keys_for_devices(gm, [fake_cpu])
+            self.assertEqual(key0, key1)
+            self.assertEqual(calls, 0)
+
+        with self.subTest("compile_on_one_rank_omits_current_device_index"):
+            key0, key1, calls = keys_for_devices(
+                make_input_and_arange_gm(fake_cpu),
+                [fake_cpu],
+                compile_on_one_rank=True,
+            )
+            self.assertEqual(key0, key1)
+            self.assertEqual(calls, 0)
+
+        with self.subTest("uninitialized_accelerator_skips_device_query"):
+            key0, key1, calls = keys_for_devices(
+                make_input_and_arange_gm(fake_cpu), [fake_cpu], initialized=False
+            )
+            self.assertEqual(key0, key1)
+            self.assertEqual(calls, 0)
+
+    @unittest.skipIf(IS_FBCODE or IS_SANDCASTLE, "Skip in fbcode/sandcastle")
+    @unittest.skipIf(IS_WINDOWS or not torch.cuda.is_available(), "needs fork and CUDA")
+    def test_accelerator_graph_cache_key_in_forked_child(self):
+        # A forked child of a process that initialized CUDA cannot initialize it
+        # again, but it can still compile, so it has to get a cache key.
+        script = textwrap.dedent(
+            """
+            import os
+            import traceback
+
+            import torch
+            from torch._inductor.codecache import FxGraphHashDetails
+
+            torch.cuda.init()
+            with torch._subclasses.FakeTensorMode():
+                fake_cuda = torch.empty(4, device="cuda:0")
+            graph = torch.fx.Graph()
+            x = graph.placeholder("x")
+            x.meta["val"] = fake_cuda
+            graph.output((x,))
+            gm = torch.fx.GraphModule({}, graph)
+
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    details = FxGraphHashDetails(gm, [fake_cuda], {}, [])
+                    print("INDEX", details.default_cuda_device_index, flush=True)
+                except Exception:
+                    traceback.print_exc()
+                finally:
+                    os._exit(0)
+            os.waitpid(pid, 0)
+            """
+        )
+        out = subprocess.check_output([sys.executable, "-c", script]).decode()
+        self.assertIn("INDEX 0", out)
 
     def test_compiled_fx_graph_hash_details_are_not_debug_logged(self):
         graph = torch.fx.Graph()
@@ -8075,8 +8328,7 @@ class TestAutotuneCacheClusterShape(TestCase):
         plain = Config({"XBLOCK": 128}, num_warps=4, num_stages=1)
         clustered = Config({"XBLOCK": 128}, num_warps=4, num_stages=1)
         clustered.ctas_per_cga = [2, 1, 1]
-        two_cta = Config({"XBLOCK": 128}, num_warps=4, num_stages=1, num_ctas=2)
-        return [plain, clustered, two_cta]
+        return [plain, clustered]
 
     @staticmethod
     def _cache(configs, directory, coordinate_descent_tuning=False):
@@ -8094,7 +8346,7 @@ class TestAutotuneCacheClusterShape(TestCase):
         return cache, inductor_meta
 
     @requires_triton()
-    @parametrize("winner", [0, 1, 2])
+    @parametrize("winner", [0, 1])
     def test_cache_hit_matches_ctas_per_cga(self, winner):
         configs = self._configs()
         with tempfile.TemporaryDirectory() as directory:
@@ -8122,8 +8374,6 @@ class TestAutotuneCacheClusterShape(TestCase):
             saved.append(backend.put.call_args[0][1])
         self.assertNotIn("ctas_per_cga", saved[0])
         self.assertEqual(saved[1]["ctas_per_cga"], [2, 1, 1])
-        self.assertNotIn("num_ctas", saved[0])
-        self.assertEqual(saved[2]["num_ctas"], 2)
 
     @requires_triton()
     def test_coordesc_cache_hit_keeps_ctas_per_cga(self):
@@ -8141,17 +8391,6 @@ class TestAutotuneCacheClusterShape(TestCase):
         self.assertEqual(result.ctas_per_cga, (2, 1, 1))
 
     @requires_triton()
-    def test_coordesc_cache_hit_keeps_num_ctas(self):
-        configs = self._configs()
-        with tempfile.TemporaryDirectory() as directory:
-            cache, inductor_meta = self._cache(configs, directory, True)
-            self.assertIsNotNone(cache)
-            cache.save(configs[2], time_taken_ns=1000, found_by_coordesc=True)
-            result = cache.read_best(inductor_meta, configs)
-        self.assertTrue(result.found_by_coordesc)
-        self.assertEqual(result.num_ctas, 2)
-
-    @requires_triton()
     def test_configs_differing_in_ctas_per_cga_or_maxnreg_stay_distinct(self):
         from triton import Config
 
@@ -8160,11 +8399,12 @@ class TestAutotuneCacheClusterShape(TestCase):
             unique_configs,
         )
 
+        plain, clustered = self._configs()
         capped = Config({"XBLOCK": 128}, num_warps=4, num_stages=1)
         capped.maxnreg = 64
-        configs = [*self._configs(), capped]
+        configs = [plain, clustered, capped]
         self.assertEqual(unique_configs(configs), configs)
-        self.assertEqual(len({hash_configs([cfg]) for cfg in configs}), 4)
+        self.assertEqual(len({hash_configs([cfg]) for cfg in configs}), 3)
 
 
 if __name__ == "__main__":

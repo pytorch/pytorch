@@ -594,7 +594,9 @@ class profile:
     def export_perfetto_trace(self, path):
         """
         Exports the collected trace in Perfetto native protobuf (.pftrace) format.
-        Writes directly to ``path`` without compression.
+        Writes directly to ``path``; ``.gz`` and ``.zst`` paths are not supported.
+        Kineto compresses the packets inside the trace with zstd, so reading it
+        requires Perfetto v58 or newer.
         """
         if not kineto_available():
             raise RuntimeError(

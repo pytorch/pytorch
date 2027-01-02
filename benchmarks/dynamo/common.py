@@ -1503,35 +1503,36 @@ def export(model, example_inputs):
     return opt_export
 
 
+def _aot_precompile_forward(model, *args, **kwargs):
+    return model(*args, **kwargs)
+
+
 def aot_precompile(model, example_inputs):
     example_args, example_kwargs = _normalize_bench_inputs(example_inputs)
 
-    with tempfile.NamedTemporaryFile(suffix=".pt", delete=False) as f:
-        save_path = f.name
-
-    with fresh_cache(), torch._dynamo.config.patch("enable_aot_compile", True):
-        compiled_fn = torch.compile(
-            model,
-            fullgraph=True,
-            options={"guard_filter_fn": lambda guards: [False for _ in guards]},
-        ).forward.aot_compile((example_args, example_kwargs))
-
-        compiled_fn.save_compiled_function(save_path)
+    # An earlier call in this process leaves its entries installed on the code
+    # objects of the model; a capture that hits them compiles nothing.
+    torch._dynamo.reset()
+    with tempfile.TemporaryDirectory() as save_dir, fresh_cache():
+        artifact_path = os.path.join(save_dir, "forward_compiled.py")
+        cache_path = os.path.join(save_dir, "forward_compiled.cache")
+        capture = torch.precompile.capture(
+            _aot_precompile_forward, artifact_path=artifact_path, cache_path=cache_path
+        )
+        with capture as cap:
+            cap(model, *example_args, **example_kwargs)
 
         torch._dynamo.reset()
-        with open(save_path, "rb") as f:
-            load_start_time = time.perf_counter()
-            loaded_fn = torch.compiler.load_compiled_function(f)
-            load_end_time = time.perf_counter()
-            print(
-                f"AOT Precompile loading time: {load_end_time - load_start_time} seconds"
-            )
+        load_start_time = time.perf_counter()
+        loaded_fn = torch.precompile.load(artifact_path, cache_path)
+        load_end_time = time.perf_counter()
+        print(f"AOT Precompile loading time: {load_end_time - load_start_time} seconds")
 
-            def opt_aot_precompile(_, example_inputs, collect_outputs=False):
-                example_args, example_kwargs = _normalize_bench_inputs(example_inputs)
-                return loaded_fn(model, *example_args, **example_kwargs)
+    def opt_aot_precompile(_, example_inputs, collect_outputs=False):
+        example_args, example_kwargs = _normalize_bench_inputs(example_inputs)
+        return loaded_fn(model, *example_args, **example_kwargs)
 
-            return opt_aot_precompile
+    return opt_aot_precompile
 
 
 def export_nativert(model, example_inputs):
@@ -2835,9 +2836,9 @@ class BenchmarkRunner:
                         "dynamo",
                         niters=1,
                     )
-                # If we use warm peak memory, the AOT model loading transient memory
-                # won't be present on the warm measurement.  We only have to account for
-                # it when using cold memory.
+                # A warm measurement has no AOT model loading transient, so only the
+                # cold one has to account for it. With --export-aot-inductor the warm
+                # pass does not call the model either: it reports what is resident.
                 elif self.args.export_aot_inductor:
                     dynamo_peak_mem -= AOTInductorModelCache.get_excess_memory(model)
 
@@ -3053,9 +3054,9 @@ class BenchmarkRunner:
                         "dynamo",
                         measure_iters=1,
                     )
-                # If we use warm peak memory, the AOT model loading transient memory
-                # won't be present on the warm measurement.  We only have to account for
-                # it when using cold memory.
+                # A warm measurement has no AOT model loading transient, so only the
+                # cold one has to account for it. With --export-aot-inductor the warm
+                # pass does not call the model either: it reports what is resident.
                 elif self.args.export_aot_inductor:
                     dynamo_peak_mem -= AOTInductorModelCache.get_excess_memory(model)
 
@@ -3584,7 +3585,8 @@ def parse_args(args=None):
         "--use-warm-peak-memory",
         "--use_warm_peak_memory",
         action="store_true",
-        help="Measure peak memory using a warm run to reduce autotuning noise",
+        help="Measure peak memory using a warm run to reduce autotuning noise. "
+        "The number is too low with cudagraphs and with --export-aot-inductor.",
     )
     parser.add_argument(
         "--print-memory",
@@ -3838,7 +3840,7 @@ def parse_args(args=None):
     group.add_argument(
         "--aot-precompile",
         action="store_true",
-        help="Measure pass rate with AOT Precompile",
+        help="Measure pass rate with torch.precompile",
     )
     group.add_argument(
         "--export-nativert",
@@ -3899,7 +3901,9 @@ def parse_args(args=None):
         parser.error("--batch-invariant requires --accuracy")
     if parsed.dashboard and parsed.performance:
         # Dashboard memory should measure the warmed model, not compile/autotune
-        # transients.
+        # transients. With cudagraphs a replay does not allocate, and with
+        # --export-aot-inductor the warm pass never calls the model, so the number
+        # is too low.
         parsed.use_warm_peak_memory = True
     return parsed
 
