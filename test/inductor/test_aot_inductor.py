@@ -6398,6 +6398,30 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
         example_inputs = (torch.randn(16, device=self.device),)
         self.check_model(Model(threshold), example_inputs)
 
+    @_requires_non_mps_gpu
+    def test_triton_kernel_annotated_float_arg(self):
+        if self.device != GPU_TYPE or self.device == "mps":
+            raise unittest.SkipTest("requires GPU")
+
+        # Triton passes alpha as the fp16 its annotation names, so eager
+        # multiplies by 0.1 rounded to fp16.
+        @triton.jit
+        def scale_kernel(x_ptr, out_ptr, alpha: tl.float16, n, BLOCK: tl.constexpr):
+            offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+            mask = offsets < n
+            x = tl.load(x_ptr + offsets, mask=mask)
+            tl.store(out_ptr + offsets, x * alpha, mask=mask)
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                out = torch.empty_like(x)
+                n = x.numel()
+                scale_kernel[(triton.cdiv(n, 256),)](x, out, 0.1, n, BLOCK=256)
+                return out
+
+        example_inputs = (torch.randn(4096, device=self.device, dtype=torch.float16),)
+        self.check_model(Model(), example_inputs, atol=0, rtol=0)
+
     @skip_if_device(lambda device: device != GPU_TYPE, "requires GPU")
     def test_triton_kernel_weird_param_order(self):
         if self.device != GPU_TYPE:

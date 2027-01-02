@@ -5825,6 +5825,38 @@ def forward(self, arg0_1, arg1_1):
         compiled_out = torch.compile(f, dynamic=True)(x)
         self.assertEqual(compiled_out, eager_out)
 
+    @requires_gpu
+    @parametrize("dtype", (torch.float16, torch.bfloat16))
+    @parametrize("cpp_wrapper", (False, True))
+    def test_triton_kernel_annotated_float_arg(self, dtype, cpp_wrapper):
+        # Triton types a float scalar by its annotation, so eager multiplies by
+        # alpha rounded to the annotated dtype; the compiled kernel must too.
+        @triton.jit
+        def scale_fp16(x_ptr, out_ptr, alpha: tl.float16, n, BLOCK: tl.constexpr):
+            offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+            mask = offsets < n
+            x = tl.load(x_ptr + offsets, mask=mask)
+            tl.store(out_ptr + offsets, x * alpha, mask=mask)
+
+        @triton.jit
+        def scale_bf16(x_ptr, out_ptr, alpha: tl.bfloat16, n, BLOCK: tl.constexpr):
+            offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+            mask = offsets < n
+            x = tl.load(x_ptr + offsets, mask=mask)
+            tl.store(out_ptr + offsets, x * alpha, mask=mask)
+
+        kernel = scale_fp16 if dtype == torch.float16 else scale_bf16
+
+        def f(x):
+            out = torch.empty_like(x)
+            kernel[(triton.cdiv(x.numel(), 256),)](x, out, 0.1, x.numel(), BLOCK=256)
+            return out
+
+        x = torch.randn(4096, device=GPU_TYPE, dtype=dtype)
+        with inductor_config.patch(cpp_wrapper=cpp_wrapper):
+            compiled_out = torch.compile(f, fullgraph=True)(x)
+        self.assertEqual(compiled_out, f(x), atol=0, rtol=0)
+
     # TODO enable this test case on XPU.
     @requires_gpu_and_triton
     @parametrize("cfg", ["normal", "cpp_wrapper"])
