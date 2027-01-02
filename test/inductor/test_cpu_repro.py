@@ -4053,6 +4053,74 @@ class CPUReproTests(TestCase):
         self.assertEqual(large_window_opt_fn(x, 4, 4), fn(x, 4, 4))
         self.assertEqual(large_window_cnt.frame_count, 1)
 
+    def _check_dynamic_cascade_sum(self, fn, hint, shapes):
+        cnt = CompileCounterWithBackend("inductor")
+        opt_fn = torch.compile(fn, backend=cnt, dynamic=True)
+        _, code = run_and_get_cpp_code(opt_fn, torch.rand(hint))
+        for shape in shapes:
+            x = torch.rand(shape)
+            self.assertEqual(opt_fn(x), fn(x.double()).float(), atol=0, rtol=1e-5)
+        self.assertEqual(cnt.frame_count, 1)
+        return code
+
+    def _check_plain_and_cascade_branches(self, code, helper):
+        FileCheck().check("<= 4096)").check_not("ascade").check_not(
+            "masked_tmp_acc"
+        ).check("else").check(helper).check("cascade_sum_combine(").run(code)
+
+    @requires_vectorization
+    def test_sum_cascade_dynamic_vec(self):
+        sizes = (3, 17, 4096, 4097, 5001, 1_000_003)
+        code = self._check_dynamic_cascade_sum(
+            lambda x: x.sum(-1), (4, 64), [(4, n) for n in sizes]
+        )
+        self._check_plain_and_cascade_branches(code, "CascadeSumHelper<at::vec::")
+
+    @config.patch({"cpp.simdlen": 0})
+    def test_sum_cascade_dynamic_scalar(self):
+        sizes = (3, 17, 4096, 4097, 5001, 1_000_003)
+        code = self._check_dynamic_cascade_sum(
+            lambda x: x.sum(-1), (4, 64), [(4, n) for n in sizes]
+        )
+        self._check_plain_and_cascade_branches(code, "CascadeSumHelper<float")
+
+    @requires_vectorization
+    def test_sum_cascade_dynamic_vertical(self):
+        code = self._check_dynamic_cascade_sum(
+            lambda x: x.sum(0), (64, 35), [(n, 35) for n in (3, 4096, 4097, 100_003)]
+        )
+        self._check_plain_and_cascade_branches(code, "CascadeSumHelper<at::vec::")
+
+    @requires_vectorization
+    def test_sum_cascade_dynamic_parallel(self):
+        sizes = (3, 4096, 4097, 5001, 1_000_003)
+        with set_num_threads(4):
+            code = self._check_dynamic_cascade_sum(
+                lambda x: x.sum(), (1_000_003,), [(n,) for n in sizes]
+            )
+        self._check_plain_and_cascade_branches(code, "CascadeSumHelper<at::vec::")
+        FileCheck().check_count("#pragma omp parallel", 2, exactly=True).run(code)
+
+    def test_sum_cascade_dynamic_always_large(self):
+        @torch.compile
+        def fn(x):
+            return x.sum()
+
+        x = torch.rand(4, 8192)
+        torch._dynamo.mark_dynamic(x, 0)
+        result, code = run_and_get_cpp_code(fn, x)
+        self.assertEqual(result, x.double().sum().float(), atol=0, rtol=1e-5)
+        FileCheck().check_not("<= 4096)").check("cascade_sum_combine(").run(code)
+
+    @requires_vectorization
+    def test_sum_cascade_dynamic_outer_loop_fusion(self):
+        metrics.reset()
+        code = self._check_dynamic_cascade_sum(
+            lambda x: x.softmax(-1), (4, 64), [(4, n) for n in (3, 4096, 4097, 100_003)]
+        )
+        self.assertEqual(len(metrics.cpp_outer_loop_fused_inner_counts), 1)
+        self._check_plain_and_cascade_branches(code, "CascadeSumHelper<at::vec::")
+
     @requires_vectorization
     @patch("torch.cuda.is_available", lambda: False)
     def test_vec_logical(self):

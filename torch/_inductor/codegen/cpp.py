@@ -219,7 +219,7 @@ def reduction_combine(
     is_bool = src_dtype == torch.bool
     if reduction_type == "sum":
         if helper_val:
-            return f"cascade_sum_combine({next_value}, &{helper_val})"
+            return f"cascade_sum_combine({var}, {next_value}, &{helper_val})"
         else:
             conjunction = "|" if is_bool else "+"
             return f"{var} {conjunction} {next_value}"
@@ -375,12 +375,18 @@ def replace_acc_name(buffer: IndentedBuffer, name: str, new_name: str):
             buffer._lines[i] = re.sub(r"\b" + f"{name}" + r"\b", f"{new_name}", line)
 
 
+# use cascade sum above this many reduced elements
+CASCADE_SUM_THRESHOLD = 4096
+# cascade_sum_combine calls between cascades, each call adds one scalar or one vector
+CASCADE_SUM_CHUNK_SIZE = 512
+
+
 def replace_cascade_sum_with_add(buffer: IndentedBuffer):
     """
-    Replaces `acc = cascade_sum_combine(value, ...)` with `acc = acc + value;`
+    Replaces `acc = cascade_sum_combine(acc, value, ...)` with `acc = acc + value;`
     """
 
-    pattern = r"(.*?)\s*=\s*cascade_sum_combine\(([^,]+),.*?\);"
+    pattern = r"(.*?)\s*=\s*cascade_sum_combine\(\1, ([^,]+),.*?\);"
     for i, line in enumerate(buffer._lines):
         if not (
             isinstance(
@@ -2184,6 +2190,8 @@ class CppKernel(Kernel):
         self.num_threads = num_threads  # num_threads the kernel specialized for
         self.reduction_omp_dec: dict[tuple[str, str], str] = {}
         self.reduction_var_names: list[str] = []
+        self.allow_cascade_sum = True
+        self.uses_cascade_sum = False
 
     def _gen_parallel_reduction_buffers(
         self,
@@ -2419,23 +2427,21 @@ class CppKernel(Kernel):
         # Check if we need accumulate helper for the reduction operation.
         # using accumulate helper generates the necessary code to improve precision for
         # sum and welford
-        # Note: using helper has non-negligible impact on performance
 
         if reduction_type == "welford_reduce":
             return True
 
         # TODO add supports for more data types when needed
-        if reduction_type == "sum" and dtype == torch.float:
+        if reduction_type == "sum" and dtype == torch.float and self.allow_cascade_sum:
             if self.call_ranges is None:
                 raise AssertionError("expected self.call_ranges is not None")
             reduction_size = functools.reduce(
                 operator.mul, self.call_ranges[self.reduction_depth :]
             )
 
-            # chunk size to balance accuracy and performance
-            chunk_size = 4096
-
-            return V.graph.sizevars.guard_or_false(sympy.Gt(reduction_size, chunk_size))
+            return not V.graph.sizevars.statically_known_leq(
+                reduction_size, CASCADE_SUM_THRESHOLD
+            )
         return False
 
     def _acc_helper_init(
@@ -2447,19 +2453,8 @@ class CppKernel(Kernel):
         num_threads=None,
         use_scalar=False,
     ):
-        num_range_thread = (
-            CeilDiv(helper_range, num_threads) if num_threads else helper_range
-        )
-        num_range_thread_expr = cexpr_index(num_range_thread)
         if reduction_type not in ["welford_reduce", "sum"]:
             raise AssertionError('expected reduction_type in ["welford_reduce", "sum"]')
-        chunk_size = 4096
-        num_chunks = CeilDiv(num_range_thread, chunk_size)
-        helper_type = (
-            "WelfordHelper"
-            if reduction_type == "welford_reduce"
-            else "CascadeSumHelper"
-        )
         if use_scalar:
             h_type = DTYPE_TO_CPP[dtype]
         else:
@@ -2468,14 +2463,18 @@ class CppKernel(Kernel):
                 if hasattr(self, "_get_vec_type")
                 else DTYPE_TO_CPP[dtype]
             )
-        helper_init_line = (
-            f"{helper_type}<{h_type}, {chunk_size}> {helper_val}"
-            f"("
-            f"{num_range_thread_expr}"
-            f");"
-        )
         if reduction_type == "sum":
-            return helper_init_line
+            return f"CascadeSumHelper<{h_type}, {CASCADE_SUM_CHUNK_SIZE}> {helper_val};"
+        num_range_thread = (
+            CeilDiv(helper_range, num_threads) if num_threads else helper_range
+        )
+        num_range_thread_expr = cexpr_index(num_range_thread)
+        chunk_size = 4096
+        num_chunks = CeilDiv(num_range_thread, chunk_size)
+        helper_init_line = (
+            f"WelfordHelper<{h_type}, {chunk_size}> {helper_val}"
+            f"({num_range_thread_expr});"
+        )
         if isinstance(num_chunks, sympy.Integer) and num_chunks <= 1:
             # When the number of chunks <= 1, there is no need to use cascade summation to improve
             # reduction accuracy. We can initialize a static WelfordHelper to improve performance.
@@ -2508,11 +2507,12 @@ class CppKernel(Kernel):
                 f"{result}_local = welford_combine({result}_local, &{helper_val});"
             )
         else:
+            self.uses_cascade_sum = True
             self.non_parallel_reduction_suffix.writeline(
-                f"{result} = cascade_sum_final(&{helper_val});"
+                f"{result} = cascade_sum_final({result}, &{helper_val});"
             )
             self.local_reduction_stores.writeline(
-                f"{result}_local = cascade_sum_final(&{helper_val});"
+                f"{result}_local = cascade_sum_final({result}_local, &{helper_val});"
             )
 
     def reduction(self, dtype, src_dtype, reduction_type, value):
@@ -2623,6 +2623,7 @@ class CppKernel(Kernel):
         return V.graph.sizevars.optimization_hint(expr)
 
     def codegen_loops_impl(self, loop_nest, code, worksharing):
+        """Write the C++ loops for `loop_nest`, including any parallel regions, to `code`."""
         if not isinstance(self, CppKernelProxy):
             raise AssertionError("expected isinstance(self, CppKernelProxy)")
         threads = parallel_num_threads()
@@ -2747,7 +2748,27 @@ class CppKernel(Kernel):
             ):
                 if _loop_nest.loops is None or depth == len(_loop_nest.loops):  # type: ignore[arg-type]
                     gen_kernel(_loop_nest)
-                else:
+                    return
+                kernel = _loop_nest.get_kernel()
+                plain_sum_proxy = (
+                    kernel.plain_sum_proxy
+                    if depth == 0 and isinstance(kernel, CppKernelProxy)
+                    else None
+                )
+                if plain_sum_proxy is None:
+                    gen_loop_with_reduction(_loop_nest, depth, in_reduction)
+                    return
+                # See Note [Dynamic cascade sum]. Keep the plain loop first: gcc
+                # generates slower code for small reductions the other way around.
+                reduction_size = sympy_product(kernel.ranges[kernel.reduction_depth :])
+                code.writeline(
+                    f"if ({cexpr_index(reduction_size)} <= {CASCADE_SUM_THRESHOLD})"
+                )
+                with code.indent():
+                    plain_loop_nest = LoopNest(_loop_nest.loops, plain_sum_proxy)
+                    gen_loop_with_reduction(plain_loop_nest, depth, in_reduction)
+                code.writeline("else")
+                with code.indent():
                     gen_loop_with_reduction(_loop_nest, depth, in_reduction)
 
             stack.enter_context(code.indent())
@@ -3719,9 +3740,9 @@ class CppVecKernel(CppKernel):
         elif reduction_type == "sum":
             if helper_val:
                 if self.tail_size:
-                    return f"cascade_sum_combine({next_value}, {cexpr_index(self.tail_size)}, &{helper_val})"
+                    return f"cascade_sum_combine({var}, {next_value}, {cexpr_index(self.tail_size)}, &{helper_val})"
                 else:
-                    return f"cascade_sum_combine({next_value}, &{helper_val})"
+                    return f"cascade_sum_combine({var}, {next_value}, &{helper_val})"
             else:
                 if self.tail_size:
                     return f"sum_masked_reduce({var}, {next_value}, {cexpr_index(self.tail_size)})"
@@ -4438,6 +4459,7 @@ class CppKernelProxy(CppKernel):
         self.call_ranges = None
         self.picked_vec_isa: cpu_vec_isa.VecISA = cpu_vec_isa.pick_vec_isa()
         self.kernels: list[CppKernel] = []
+        self.plain_sum_proxy: CppKernelProxy | None = None
 
     def data_type_propagation(self, nodes):
         for _node in nodes:
@@ -4752,6 +4774,7 @@ class CppKernelProxy(CppKernel):
                 # pyrefly: ignore [bad-assignment]
                 metrics.generated_kernel_count -= 1
 
+                kernel.allow_cascade_sum = self.allow_cascade_sum
                 run(kernel)
                 return kernel
 
@@ -4962,11 +4985,42 @@ class CppKernelProxy(CppKernel):
             )
             self.loop_nest.set_kernel(self)
 
+    def codegen_plain_sum_proxy(self, fn_list, var_sizes_list):
+        """
+        Note [Dynamic cascade sum]
+        Cascade sum is only worth its overhead for large reductions. When the
+        reduction size is dynamic we can't choose at compile time without a guard,
+        so we generate the kernels a second time without cascade sum and pick
+        between the two at runtime. Tiling doesn't depend on allow_cascade_sum, so
+        both variants share one loop nest.
+        """
+        if not any(kernel.uses_cascade_sum for kernel in self.kernels):
+            return
+        if self.call_ranges is None:
+            raise AssertionError("expected self.call_ranges is not None")
+        reduction_size = sympy_product(self.call_ranges[self.reduction_depth :])
+        if V.graph.sizevars.statically_known_gt(reduction_size, CASCADE_SUM_THRESHOLD):
+            return
+        kernel_count = metrics.generated_kernel_count
+        vec_kernel_count = metrics.generated_cpp_vec_kernel_count
+        proxy = type(self)(self.kernel_group)
+        proxy.allow_cascade_sum = False
+        with torch._inductor.config.patch(inplace_buffers=False):
+            proxy.codegen_functions(fn_list, var_sizes_list)
+        if self.loop_nest is None or proxy.loop_nest is None:
+            raise AssertionError("expected loop_nest is not None")
+        if proxy.loop_nest.loops != self.loop_nest.loops:
+            raise AssertionError("expected the same loops with and without cascade sum")
+        metrics.generated_kernel_count = kernel_count
+        metrics.generated_cpp_vec_kernel_count = vec_kernel_count
+        self.plain_sum_proxy = proxy
+
     def codegen_loop_bodies(self, loop_bodies, var_sizes_list):
         for body in loop_bodies:
             self.legalize_lowp_fp_dtype_loopbody(body)
             DataTypePropagation.propagate_loopbody(body)
         self.codegen_functions(loop_bodies, var_sizes_list)
+        self.codegen_plain_sum_proxy(loop_bodies, var_sizes_list)
 
     def codegen_nodes(self, nodes: list[SchedulerNode]):
         # Legalize BF16 node by adding to_dtype explicitly
@@ -5001,6 +5055,7 @@ class CppKernelProxy(CppKernel):
 
         var_sizes_list = [node.group[1] for node in nodes]
         self.codegen_functions(fn_list, var_sizes_list)
+        self.codegen_plain_sum_proxy(fn_list, var_sizes_list)
 
     def codegen_loops(self, code, worksharing):
         self.codegen_loops_impl(self.loop_nest, code, worksharing)
