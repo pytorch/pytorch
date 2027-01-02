@@ -4194,10 +4194,15 @@ std::tuple<Tensor, Tensor> linalg_eig_jvp(
                                             : dP.diagonal(0, -2, -1);
   auto dV = [&dP, &V, &L, is_hermitian] {
     auto dX = [&] {
-      auto ret = dP / (L.unsqueeze(-2) - L.unsqueeze(-1));
+      const auto E = [&L] {
+        auto ret = L.unsqueeze(-2) - L.unsqueeze(-1);
+        // Without this, the backward of this formula is NaN
+        ret.diagonal(0, -2, -1).fill_(1.);
+        return ret;
+      }();
+      auto ret = dP / E;
       ret.diagonal(0, -2, -1).zero_();
-      ret = at::matmul(V, ret);
-      return ret;
+      return at::matmul(V, ret);
     }();
 
     // NOLINTNEXTLINE(bugprone-branch-clone)
