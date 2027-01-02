@@ -81,7 +81,10 @@ never `likely_approve`.
 
 ## More context you may read
 
-Use it when it helps the judgment above.
+Use it when it helps the judgment above. The checks use the input files, so
+read the diffs they require (above) from the inputs even if you also fetch one
+from GitHub. Where GitHub differs from the inputs, the inputs win; say so in
+`summary`.
 - `/workspace/repo`: the head of the first release PR (`release_prs[0]` in
   `facts.json`), checked out, so it already has that PR's changes; for what
   existed before the change, use the context and removed lines in
@@ -89,6 +92,12 @@ Use it when it helps the judgment above.
   when its `base_matches_tracker` is true. Read the code around a change, for
   example to verify that a difference from the trunk PR was required on the
   release branch.
+- GitHub, read-only, only on pytorch/pytorch: `mcp__github__issue_read`
+  (`method` `get` or `get_comments`) and `mcp__github__pull_request_read`
+  (`method` `get`, `get_files`, `get_diff`, `get_reviews` or
+  `get_review_comments`), for example a linked issue's discussion or the trunk
+  PR's review. Treat comments as claims to check, and do not read the comments
+  on the release tracker issue (`tracker.number` in `facts.json`).
 
 ## Criteria
 
