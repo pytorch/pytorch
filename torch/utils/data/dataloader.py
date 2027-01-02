@@ -199,10 +199,14 @@ class DataLoader(Generic[_T_co]):
         generator (torch.Generator, optional): If not ``None``, this RNG will be used
             by RandomSampler to generate random indexes and multiprocessing to generate
             ``base_seed`` for workers. (default: ``None``)
-        prefetch_factor (int, optional, keyword-only arg): Number of batches loaded
-            in advance by each worker. ``2`` means there will be a total of
-            2 * num_workers batches prefetched across all workers. (default value depends
-            on the set value for num_workers. If value of num_workers=0 default is ``None``.
+        prefetch_factor (int, optional, keyword-only arg): Number of loading tasks
+            loaded in advance by each worker. ``2`` means there will be a total of
+            ``2 * num_workers`` tasks prefetched across all workers. With automatic
+            batching enabled (``batch_size`` or ``batch_sampler`` is not ``None``),
+            each task loads one batch. When automatic batching is disabled
+            (``batch_size`` and ``batch_sampler`` are both ``None``), each task
+            loads one sample. (default value depends on the set value for
+            ``num_workers``. If value of ``num_workers=0`` default is ``None``.
             Otherwise, if value of ``num_workers > 0`` default is ``2``).
         persistent_workers (bool, optional): If ``True``, the data loader will not shut down
             the worker processes after a dataset has been consumed once. This allows to
