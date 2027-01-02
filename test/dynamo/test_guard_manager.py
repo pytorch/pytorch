@@ -1338,15 +1338,6 @@ class RecursiveDictTagTests(torch._dynamo.test_case.TestCase):
 class TagSafetyChecks(RecursiveDictTagTests):
     hw_classification = HardwareClassification.GENERIC
 
-    def setUp(self):
-        super().setUp()
-        self._prev = torch._dynamo.config.use_recursive_dict_tags_for_guards
-        torch._dynamo.config.use_recursive_dict_tags_for_guards = True
-
-    def tearDown(self):
-        super().tearDown()
-        torch._dynamo.config.use_recursive_dict_tags_for_guards = self._prev
-
     def test_immutable_tag_safe(self):
         class Bar:
             pass
