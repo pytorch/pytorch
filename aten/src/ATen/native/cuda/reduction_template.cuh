@@ -87,6 +87,7 @@ const std::string reduction_template_0 = R"ESCAPE(
   int num_threads;
 
   bool vectorize_input = false;
+  bool vectorize_short_input = false;
   int output_vec_size = 1;
 
   C10_HOST_DEVICE bool should_block_x_reduce() const {
