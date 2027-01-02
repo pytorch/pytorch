@@ -14113,6 +14113,70 @@ class TestNNDeviceType(NNTestCase):
         F.threshold(x, 0.5, 0.5, inplace=True)
         F.threshold_(x, 0.5, 0.5)
 
+    @staticmethod
+    def _threshold_unrepresentable_case(dtype):
+        # 0.3 is not representable in bf16/fp16; dtype(0.3) > 0.3, so an input
+        # equal to dtype(0.3) must be kept, as in the fp32/fp64 computation.
+        threshold = 0.3
+        tie = torch.tensor(threshold, dtype=dtype).item()
+        values = [tie, 0.25, 0.5, -1.0]
+        x_ref = torch.tensor(values, dtype=torch.double)
+        keep = x_ref > threshold
+        expected_out = torch.where(keep, x_ref, 2.0).to(dtype)
+        return threshold, values, expected_out, keep.to(dtype)
+
+    @dtypes(torch.bfloat16, torch.half)
+    def test_threshold_decomp_unrepresentable_threshold(self, device, dtype):
+        from torch._decomp.decompositions import threshold_backward as threshold_backward_decomp
+        from torch._refs.nn.functional import threshold as threshold_decomp
+
+        threshold, values, expected_out, expected_grad = self._threshold_unrepresentable_case(dtype)
+        x = torch.tensor(values, dtype=dtype, device=device)
+        out = threshold_decomp(x, threshold, 2.0)
+        grad = threshold_backward_decomp(torch.ones_like(x), x, threshold)
+        self.assertEqual(out.cpu(), expected_out, atol=0, rtol=0)
+        self.assertEqual(grad.cpu(), expected_grad, atol=0, rtol=0)
+
+    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6913
+    @dtypes(torch.bfloat16, torch.half)
+    def test_threshold_unrepresentable_threshold(self, device, dtype):
+        threshold, values, expected_out, expected_grad = self._threshold_unrepresentable_case(dtype)
+        x = torch.tensor(values, dtype=dtype, device=device, requires_grad=True)
+        out = F.threshold(x, threshold, 2.0)
+        out.backward(torch.ones_like(out))
+        self.assertEqual(out.detach().cpu(), expected_out, atol=0, rtol=0)
+        self.assertEqual(x.grad.cpu(), expected_grad, atol=0, rtol=0)
+
+    @expectedFailureMPS  # No MPS threshold kernel with a different out dtype
+    def test_threshold_lower_precision_out(self, device):
+        # The comparison uses the inputs' dtype, not the out= dtype:
+        # x = float(0.3) <= threshold 0.3 although bfloat16(x) is above
+        # the threshold floored to bfloat16.
+        x = torch.tensor([0.2, 0.3, 0.4], device=device)
+        out = torch.empty(3, dtype=torch.bfloat16, device=device)
+        torch.ops.aten.threshold.out(x, 0.3, 5.0, out=out)
+        self.assertEqual(out.cpu(), torch.tensor([5.0, 5.0, 0.4]).bfloat16(), atol=0, rtol=0)
+        grad = torch.ones(3, device=device)
+        torch.ops.aten.threshold_backward.grad_input(grad, x, 0.3, grad_input=out)
+        self.assertEqual(out.cpu(), torch.tensor([0.0, 0.0, 1.0]).bfloat16(), atol=0, rtol=0)
+
+    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6913
+    def test_threshold_out_of_range_threshold_half(self, device):
+        # A threshold outside the float16 range is compared in float, as on
+        # CPU: 65504 <= 1e5 and -65504 > -1e5. An out-of-range value raises.
+        values = [65504.0, float("inf"), -65504.0, float("-inf")]
+        for threshold in (1e5, 100000, -1e5, -100000):
+            x = torch.tensor(values, dtype=torch.half, device=device, requires_grad=True)
+            keep = torch.tensor(values, dtype=torch.double) > threshold
+            out = F.threshold(x, threshold, 2.0)
+            out.backward(torch.ones_like(out))
+            expected_out = torch.where(keep, torch.tensor(values, dtype=torch.double), 2.0).half()
+            self.assertEqual(out.detach().cpu(), expected_out, atol=0, rtol=0, msg=f"{threshold}")
+            self.assertEqual(x.grad.cpu(), keep.half(), atol=0, rtol=0, msg=f"{threshold}")
+        x = torch.tensor(values, dtype=torch.half, device=device)
+        with self.assertRaisesRegex(RuntimeError, "overflow"):
+            F.threshold(x, 0.5, 1e5)
+
     @expectedFailureMPS  # Double is unsupported
     def test_triplet_margin_with_distance_loss_default_parity(self, device):
         # Test for `nn.TripletMarginWithDistanceLoss` and

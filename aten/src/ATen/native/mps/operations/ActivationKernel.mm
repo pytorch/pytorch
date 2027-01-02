@@ -3,6 +3,7 @@
 #include <ATen/TensorIterator.h>
 #include <ATen/mps/MPSProfiler.h>
 #include <ATen/native/Activation.h>
+#include <ATen/native/ThresholdToDtype.h>
 #include <ATen/native/mps/OperationUtils.h>
 
 #ifndef AT_PER_OPERATOR_HEADERS
@@ -100,7 +101,7 @@ static void hardtanh_backward_kernel(TensorIterator& iter, const Scalar& min, co
 
 static void threshold_kernel(TensorIteratorBase& iter, const Scalar& threshold, const Scalar& value) {
   AT_DISPATCH_ALL_TYPES_AND2(c10::kHalf, c10::kBFloat16, iter.common_dtype(), "threshold_mps", [&]() {
-    ThresholdParams<scalar_t> params{threshold.to<scalar_t>(), value.to<scalar_t>()};
+    ThresholdParams<scalar_t> params{threshold_to_dtype<scalar_t>(threshold), value.to<scalar_t>()};
     lib.exec_binary_kernel_with_params(
         iter,
         "threshold",
