@@ -1246,26 +1246,15 @@ def aot_module_simplified(
             disable_functionalization=disable_functionalization,
         )
 
-        compiled_fn = None
-
-        if (
-            isinstance(fw_compiler, SerializableAOTDispatchCompiler)
-            or torch._functorch.config.force_autograd_cache
-        ):
-            local = should_use_local_autograd_cache()
-            remote = should_use_remote_autograd_cache()
-            if local or remote:
-                set_feature_use("aot_autograd_remote_cache", remote)
-                compiled_fn, aot_config = AOTAutogradCache.try_load(
-                    mod,
-                    fake_flat_args,
-                    aot_config,
-                    compiler_config_extra,
-                    local,
-                    remote,
-                    act_input_paths,
-                    compile_region_name=compile_region_name,
-                )
+        compiled_fn, aot_config = _try_load_from_autograd_cache(
+            mod,
+            fw_compiler,
+            fake_flat_args,
+            aot_config,
+            compiler_config_extra,
+            act_input_paths,
+            compile_region_name,
+        )
 
         if compiled_fn is None:
             if (
@@ -1342,6 +1331,38 @@ def aot_module_simplified(
     if aot_config.precompile_backend_id is not None:
         _backend_id_of_returned[forward] = aot_config.precompile_backend_id
     return forward
+
+
+def _try_load_from_autograd_cache(
+    mod: torch.fx.GraphModule | torch._dynamo.utils.GmWrapper,
+    fw_compiler: AOTDispatchCompiler,
+    fake_flat_args: FakifiedFlatArgs,
+    aot_config: AOTConfig,
+    compiler_config_extra: CompilerConfigExtra | None,
+    act_input_paths: list[ActInputPath],
+    compile_region_name: str | None,
+) -> tuple[Callable[..., Any] | None, AOTConfig]:
+    compiled_fn = None
+
+    if (
+        isinstance(fw_compiler, SerializableAOTDispatchCompiler)
+        or torch._functorch.config.force_autograd_cache
+    ):
+        local = should_use_local_autograd_cache()
+        remote = should_use_remote_autograd_cache()
+        if local or remote:
+            set_feature_use("aot_autograd_remote_cache", remote)
+            compiled_fn, aot_config = AOTAutogradCache.try_load(
+                mod,
+                fake_flat_args,
+                aot_config,
+                compiler_config_extra,
+                local,
+                remote,
+                act_input_paths,
+                compile_region_name=compile_region_name,
+            )
+    return compiled_fn, aot_config
 
 
 def boxed_nop_preserve_node_meta(
@@ -1829,6 +1850,49 @@ https://github.com/pytorch/pytorch/issues/101192
     )
 
 
+def _check_joint_simple_calling_convention(
+    metadata: ViewAndMutationMeta,
+    in_spec: pytree.TreeSpec,
+    out_spec: pytree.TreeSpec | None,
+) -> None:
+    # No input mutations
+    if (
+        len([x for x in metadata.input_info if x.mutates_data or x.mutates_metadata])
+        != 0
+    ):
+        raise RuntimeError(
+            f"aot_export_joint_simple does not support input mutations. {str(metadata)}"
+        )
+    # No output aliasing
+    if (
+        len([x for x in metadata.output_info if x.output_type != OutputType.non_alias])
+        != 0
+    ):
+        raise RuntimeError(
+            f"aot_export_joint_simple does not support outputs that alias inputs. {str(metadata)}"
+        )
+    # No pytrees
+    if in_spec.is_leaf():
+        raise RuntimeError(
+            f"aot_export_joint_simple requires inputs to be a single list/tuple. in_spec={str(in_spec)}"
+        )
+    if not all(child.is_leaf() for child in in_spec.children()):
+        raise RuntimeError(
+            f"aot_export_joint_simple requires individual inputs not to be pytrees. in_spec={str(in_spec)}"
+        )
+
+    if out_spec is None:
+        raise AssertionError("out_spec must not be None")
+    if out_spec.is_leaf():
+        raise RuntimeError(
+            f"aot_export_joint_simple requires outputs to be a single list/tuple. out_spec={str(out_spec)}"
+        )
+    if not all(child.is_leaf() for child in out_spec.children()):
+        raise RuntimeError(
+            f"aot_export_joint_simple requires individual outputs not to be pytrees. out_spec={str(out_spec)}"
+        )
+
+
 def aot_export_joint_simple(
     func: Callable[..., Any],
     args: tuple[Any, ...],
@@ -1884,42 +1948,7 @@ def aot_export_joint_simple(
     # any calling convention changes compared to the original function.
     # These restrictions are *in addition to* the general restrictions on export.
 
-    # No input mutations
-    if (
-        len([x for x in metadata.input_info if x.mutates_data or x.mutates_metadata])
-        != 0
-    ):
-        raise RuntimeError(
-            f"aot_export_joint_simple does not support input mutations. {str(metadata)}"
-        )
-    # No output aliasing
-    if (
-        len([x for x in metadata.output_info if x.output_type != OutputType.non_alias])
-        != 0
-    ):
-        raise RuntimeError(
-            f"aot_export_joint_simple does not support outputs that alias inputs. {str(metadata)}"
-        )
-    # No pytrees
-    if in_spec.is_leaf():
-        raise RuntimeError(
-            f"aot_export_joint_simple requires inputs to be a single list/tuple. in_spec={str(in_spec)}"
-        )
-    if not all(child.is_leaf() for child in in_spec.children()):
-        raise RuntimeError(
-            f"aot_export_joint_simple requires individual inputs not to be pytrees. in_spec={str(in_spec)}"
-        )
-
-    if out_spec is None:
-        raise AssertionError("out_spec must not be None")
-    if out_spec.is_leaf():
-        raise RuntimeError(
-            f"aot_export_joint_simple requires outputs to be a single list/tuple. out_spec={str(out_spec)}"
-        )
-    if not all(child.is_leaf() for child in out_spec.children()):
-        raise RuntimeError(
-            f"aot_export_joint_simple requires individual outputs not to be pytrees. out_spec={str(out_spec)}"
-        )
+    _check_joint_simple_calling_convention(metadata, in_spec, out_spec)
     # TODO: we might have to temporarily patch config.functionalize_rng
     # so that it doesn't run when we're exporting a higher order op.
 
