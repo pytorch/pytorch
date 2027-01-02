@@ -76,6 +76,16 @@ class TestResources(PackageTestCase):
 
         self.assertIsNone(importer.get_resource_reader("nonexistent_package"))
 
+    def test_resource_reader_non_package(self):
+        """get_resource_reader returns None for modules that are not packages."""
+        buffer = BytesIO()
+        with PackageExporter(buffer) as pe:
+            pe.save_source_string("my_mod", "X = 1\n", is_package=False)
+        buffer.seek(0)
+        importer = PackageImporter(buffer)
+
+        self.assertIsNone(importer.get_resource_reader("my_mod"))
+
     @skipIf(version_info >= (3, 13), "https://github.com/python/cpython/issues/127012")
     def test_package_resource_access(self):
         """Packaged modules should be able to use the importlib.resources API to access
