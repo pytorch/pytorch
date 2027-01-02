@@ -844,44 +844,68 @@ def aot_function(
 
         # Compile the function and save it in the cache
         if cached_res is None:
-            flat_fn, out_spec = create_tree_flattened_fn(fn, args, kwargs)
-            (fake_mode, shape_env) = construct_fake_mode(flat_args, aot_config)
-            fake_flat_args: FakifiedFlatArgs
-            fake_flat_args, act_input_paths = process_inputs(
-                flat_args, aot_config, fake_mode, shape_env
+            cached_res = _compile_aot_function(
+                fn,
+                args,
+                kwargs,
+                flat_args,
+                aot_config,
+                partition_fn,
+                fw_compiler,
+                bw_compiler,
+                inference_compiler,
             )
-            # TODO: We actually could use the pytree path to make better descs.
-            # Also, the descs here are bad if you do aot_module.
-            fake_flat_args_descs: list[AOTInput] = [
-                PlainAOTInput(i) for i in range(len(fake_flat_args))
-            ]
-            with contextlib.ExitStack() as stack:
-                aot_state = create_aot_state(
-                    stack,
-                    flat_fn,
-                    fake_flat_args,
-                    fake_flat_args_descs,
-                    aot_config,
-                    fake_mode,
-                    shape_env,
-                )
-                aot_state.fw_metadata.act_input_paths = act_input_paths
-                aot_graph_capture = aot_stage1_graph_capture(aot_state, flat_fn)
-                compiled_fn, _ = aot_stage2_compile(
-                    aot_state,
-                    aot_graph_capture,
-                    partition_fn,
-                    fw_compiler,
-                    bw_compiler,
-                    inference_compiler,
-                )
-            cached_res = (compiled_fn, out_spec)
 
         cached_fn, out_spec = cached_res
         out = cached_fn(flat_args)
         return out_spec.unflatten(out)
 
     return returned_function
+
+
+def _compile_aot_function(
+    fn: Callable[..., Any],
+    args: Sequence[Any],
+    kwargs: dict[str, Any],
+    flat_args: list[Any],
+    aot_config: AOTConfig,
+    partition_fn: Callable[..., Any],
+    fw_compiler: AOTDispatchCompiler,
+    bw_compiler: AOTDispatchCompiler | None,
+    inference_compiler: AOTDispatchCompiler | None,
+) -> tuple[Callable[..., Any], PytreeThunk]:
+    flat_fn, out_spec = create_tree_flattened_fn(fn, args, kwargs)
+    (fake_mode, shape_env) = construct_fake_mode(flat_args, aot_config)
+    fake_flat_args: FakifiedFlatArgs
+    fake_flat_args, act_input_paths = process_inputs(
+        flat_args, aot_config, fake_mode, shape_env
+    )
+    # TODO: We actually could use the pytree path to make better descs.
+    # Also, the descs here are bad if you do aot_module.
+    fake_flat_args_descs: list[AOTInput] = [
+        PlainAOTInput(i) for i in range(len(fake_flat_args))
+    ]
+    with contextlib.ExitStack() as stack:
+        aot_state = create_aot_state(
+            stack,
+            flat_fn,
+            fake_flat_args,
+            fake_flat_args_descs,
+            aot_config,
+            fake_mode,
+            shape_env,
+        )
+        aot_state.fw_metadata.act_input_paths = act_input_paths
+        aot_graph_capture = aot_stage1_graph_capture(aot_state, flat_fn)
+        compiled_fn, _ = aot_stage2_compile(
+            aot_state,
+            aot_graph_capture,
+            partition_fn,
+            fw_compiler,
+            bw_compiler,
+            inference_compiler,
+        )
+    return compiled_fn, out_spec
 
 
 def aot_module(mod: nn.Module, *args: Any, **kwargs: Any) -> nn.Module:
