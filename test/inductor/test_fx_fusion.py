@@ -129,6 +129,57 @@ class TestFxFusion(TestCase):
         self.assertEqual(count_call_function(traced, torch.cat), 1)
         self.assertEqual(count_call_method(traced, "tanh"), 1)
 
+    def test_sink_cat_after_pointwise_relu(self):
+        def test_f_relu(x, y):
+            return torch.nn.functional.relu(torch.cat([x, y], dim=-1))
+
+        def test_f_relu_inplace(x, y):
+            return torch.nn.functional.relu(torch.cat([x, y], dim=-1), inplace=True)
+
+        trace_func = chain_passes(torch.fx.symbolic_trace, sink_cat_after_pointwise)
+        inputs = [
+            torch.randn(8, 8),
+            torch.randn(8, 8),
+        ]
+        traced = trace_func(test_f_relu, inputs)
+        torch.testing.assert_close(test_f_relu(*inputs), traced(*inputs))
+        self.assertEqual(count_call_function(traced, torch.nn.functional.relu), 2)
+        self.assertEqual(count_call_function(traced, torch.cat), 1)
+
+        traced_inplace = trace_func(test_f_relu_inplace, inputs)
+        torch.testing.assert_close(
+            test_f_relu_inplace(*inputs), traced_inplace(*inputs)
+        )
+        self.assertEqual(
+            count_call_function(traced_inplace, torch.nn.functional.relu), 1
+        )
+        self.assertEqual(count_call_function(traced_inplace, torch.cat), 1)
+
+    def test_sink_cat_after_pointwise_relu_dynamo(self):
+        graphs = []
+
+        def backend(gm, example_inputs):
+            sink_cat_after_pointwise(gm)
+            graphs.append(gm)
+            return gm.forward
+
+        def test_f_relu(x, y):
+            return torch.nn.functional.relu(torch.cat([x, y], dim=-1))
+
+        def test_nn_relu(x, y):
+            return torch.nn.ReLU()(torch.cat([x, y], dim=-1))
+
+        inputs = (torch.randn(8, 8), torch.randn(8, 8))
+        for f in (test_f_relu, test_nn_relu):
+            torch._dynamo.reset()
+            graphs.clear()
+            compiled = torch.compile(f, backend=backend, fullgraph=True)
+            torch.testing.assert_close(compiled(*inputs), f(*inputs))
+            self.assertEqual(
+                count_call_function(graphs[-1], torch.nn.functional.relu), 2
+            )
+            self.assertEqual(count_call_function(graphs[-1], torch.cat), 1)
+
     def test_linear_permute_fusion(self):
         class TestModule(torch.nn.Module):
             def __init__(self, k: int, n: int, has_bias: bool):
