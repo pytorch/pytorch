@@ -31,6 +31,7 @@ from torch._export.non_strict_utils import _enable_graph_inputs_of_type_nn_modul
 from torch._export.verifier import load_verifier
 from torch._higher_order_ops.user_kernel_hop import get_user_kernel_hop_info
 from torch._library.opaque_object import get_opaque_type_name, is_custom_class_obj
+from torch._prims_common import compute_required_storage_length
 from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode, is_fake_tensor
 from torch.fx._symbolic_trace import _ConstantAttributeType
 from torch.fx.experimental import symbolic_shapes
@@ -2533,16 +2534,23 @@ class GraphModuleDeserializer(metaclass=Final):
         tensor_meta: TensorMeta,
     ) -> FakeTensor:
         with self.fake_tensor_mode:
-            return cast(
-                FakeTensor,
-                torch.empty_strided(
-                    tuple(self.deserialize_sym_int(val) for val in tensor_meta.sizes),  # type: ignore[misc]
-                    tuple(self.deserialize_sym_int(val) for val in tensor_meta.strides),  # type: ignore[misc]
-                    device=deserialize_device(tensor_meta.device),
-                    dtype=_SERIALIZE_TO_TORCH_DTYPE[tensor_meta.dtype],
-                    requires_grad=tensor_meta.requires_grad,
-                ),
-            )
+            sym_int = self.deserialize_sym_int
+            sizes = tuple(sym_int(val) for val in tensor_meta.sizes)
+            strides = tuple(sym_int(val) for val in tensor_meta.strides)
+            device = deserialize_device(tensor_meta.device)
+            dtype = _SERIALIZE_TO_TORCH_DTYPE[tensor_meta.dtype]
+            offset = tensor_meta.storage_offset
+            # Keep a concrete offset: the graph may hold offsets computed from it, e.g.
+            # an as_strided of an input at the input's offset + k. A symbolic offset is
+            # left out, as before: it can refer to unbacked symbols no node binds.
+            if offset.type == "as_int" and offset.as_int != 0:
+                # pyrefly: ignore [bad-argument-type]
+                length = compute_required_storage_length(sizes, strides, offset.as_int)
+                storage = torch.empty(length, device=device, dtype=dtype)
+                tensor = storage.as_strided(sizes, strides, offset.as_int)
+            else:
+                tensor = torch.empty_strided(sizes, strides, device=device, dtype=dtype)
+            return cast(FakeTensor, tensor.requires_grad_(tensor_meta.requires_grad))
 
     def deserialize_script_obj_meta(
         self, script_obj_meta: CustomObjArgument
