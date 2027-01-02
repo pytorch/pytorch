@@ -734,7 +734,8 @@ def sparse_(
 
     Args:
         tensor: an n-dimensional `torch.Tensor`
-        sparsity: The fraction of elements in each column to be set to zero
+        sparsity: The fraction of elements in each column to be set to zero.
+            Must be in the range [0, 1]
         std: the standard deviation of the normal distribution used to generate
             the non-zero values
         generator: the torch Generator to sample from (default: None)
@@ -745,6 +746,9 @@ def sparse_(
     """
     if tensor.ndimension() != 2:
         raise ValueError("Only tensors with 2 dimensions are supported")
+
+    if not 0.0 <= sparsity <= 1.0:
+        raise ValueError(f"sparsity must be in the range [0, 1], got {sparsity}")
 
     if tensor.is_meta:
         return tensor
