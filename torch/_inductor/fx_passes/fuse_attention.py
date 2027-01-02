@@ -778,6 +778,9 @@ def _sfdp_replacement_25(query, key, value, attn_mask, dropout_p):
     query = query.permute(0, 2, 1, 3)
     key = key.permute(0, 2, 1, 3)
     value = value.permute(0, 2, 1, 3)
+    if attn_mask.dtype == torch.bool:
+        # the pattern adds the mask; SDPA would treat a bool mask as keep/drop
+        attn_mask = attn_mask.to(dtype=query.dtype)
     if _attention_iface(attn_mask.device.type).needs_contiguous_attn_mask():
         attn_mask = attn_mask.contiguous()
     return _scaled_dot_product_attention(
@@ -812,6 +815,9 @@ def _sfdp_replacement_26(query, key, value, attn_mask, dropout_p):
     query = query.permute(0, 2, 1, 3)
     key = key.permute(0, 2, 1, 3)
     value = value.permute(0, 2, 1, 3)
+    if attn_mask.dtype == torch.bool:
+        # the pattern adds the mask; SDPA would treat a bool mask as keep/drop
+        attn_mask = attn_mask.to(dtype=query.dtype)
     if _attention_iface(attn_mask.device.type).needs_contiguous_attn_mask():
         attn_mask = attn_mask.contiguous()
     return (

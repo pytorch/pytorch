@@ -1987,6 +1987,54 @@ class TestSDPAPatternRewriterTemplate(TestCase):
             check_train=False,
         )
 
+    # both masks give the same graph, and a cache hit would skip the fusion pass
+    @torch._inductor.config.patch(fx_graph_cache=False)
+    def _check_sdpa_rewriter_bool_mask(self, dot_prod_attention, pattern_name):
+        # Adding a bool mask adds 1 or 0, so an all-False mask changes nothing.
+        masks = [
+            torch.ones(8, 8, dtype=torch.bool, device=self.device).tril(),
+            torch.zeros(8, 8, dtype=torch.bool, device=self.device),
+        ]
+        for dtype, batch_size, attn_mask in itertools.product(
+            [torch.bfloat16, torch.half], [1, 2], masks
+        ):
+            torch._dynamo.reset()
+            tensor_shape = (batch_size, 8, 2, 16)
+            args = [
+                torch.randn(tensor_shape, dtype=dtype, device=self.device),
+                torch.randn(tensor_shape, dtype=dtype, device=self.device),
+                torch.randn(tensor_shape, dtype=dtype, device=self.device),
+                attn_mask.view(1, 1, 8, 8),
+            ]
+            suffix = "_bs1" if batch_size == 1 else ""
+            self._check_common(
+                dot_prod_attention,
+                args1=args,
+                check_train=False,
+                # eager rounds the scores to bf16, the fused kernel does not
+                atol=1e-1 if dtype == torch.bfloat16 else 1e-2,
+                rtol=1e-2,
+                expected_fused_attention_patterns={
+                    False: f"{pattern_name}_half{suffix}_inference"
+                },
+            )
+
+    def _test_sdpa_rewriter_25_bool_mask(self):
+        def dot_prod_attention(
+            query: torch.Tensor,
+            key: torch.Tensor,
+            value: torch.Tensor,
+            attn_mask: torch.Tensor,
+        ) -> torch.Tensor:
+            query = query.transpose(1, 2)
+            key = key.transpose(1, 2)
+            value = value.transpose(1, 2)
+            scores = torch.matmul(query, key.permute(0, 1, 3, 2)) + attn_mask
+            attn_weights = scores.float().softmax(dim=-1).type(value.dtype)
+            return attn_weights.matmul(value)
+
+        self._check_sdpa_rewriter_bool_mask(dot_prod_attention, "_sfdp_pattern_25")
+
     @torch._inductor.config.patch("cache_sdpa_constraint", True)
     def _test_cache_sdpa_constraint_shared_kv_enabled(self):
         """When cache_sdpa_constraint is True and the same tensor feeds both key
@@ -2113,6 +2161,22 @@ class TestSDPAPatternRewriterTemplate(TestCase):
             has_dropout=True,
             check_train=False,
         )
+
+    def _test_sdpa_rewriter_26_bool_mask(self):
+        def dot_prod_attention(
+            query: torch.Tensor,
+            key: torch.Tensor,
+            value: torch.Tensor,
+            attn_mask: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            query = query.transpose(1, 2)
+            key = key.transpose(1, 2)
+            value = value.transpose(1, 2)
+            scores = torch.matmul(query, key.permute(0, 1, 3, 2)) + attn_mask
+            attn_weights = scores.float().softmax(dim=-1).type(value.dtype)
+            return attn_weights.matmul(value), key, value
+
+        self._check_sdpa_rewriter_bool_mask(dot_prod_attention, "_sfdp_pattern_26")
 
     def _test_sdpa_rewriter_27(self):
         def dot_prod_attention(
@@ -2710,6 +2774,12 @@ if HAS_XPU_AND_TRITON or (HAS_CUDA_AND_TRITON and PLATFORM_SUPPORTS_FUSED_ATTENT
             test_sdpa_rewriter_26_gpu = functools.partialmethod(
                 TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_26
             )
+            test_sdpa_rewriter_25_bool_mask_gpu = functools.partialmethod(
+                TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_25_bool_mask
+            )
+            test_sdpa_rewriter_26_bool_mask_gpu = functools.partialmethod(
+                TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_26_bool_mask
+            )
             test_sdpa_rewriter_27_gpu = functools.partialmethod(
                 TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_27
             )
@@ -2854,6 +2924,12 @@ if RUN_CPU:
         )
         test_sdpa_rewriter_24_bf16_cpu = functools.partialmethod(
             TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_24_bf16
+        )
+        test_sdpa_rewriter_25_bool_mask_cpu = functools.partialmethod(
+            TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_25_bool_mask
+        )
+        test_sdpa_rewriter_26_bool_mask_cpu = functools.partialmethod(
+            TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_26_bool_mask
         )
         test_cache_sdpa_constraint_shared_kv_cpu = (
             TestSDPAPatternRewriterTemplate._test_cache_sdpa_constraint_shared_kv
