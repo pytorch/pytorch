@@ -241,6 +241,9 @@ class GradScaler:
                 return val * stash[0].get(val.device)
             if isinstance(val, abc.Iterable):
                 iterable = map(apply_scale, val)
+                if isinstance(val, tuple) and hasattr(val, "_fields"):
+                    # namedtuple constructors take one argument per field
+                    return type(val)(*iterable)
                 if isinstance(val, (list, tuple)):
                     return type(val)(iterable)
                 return iterable

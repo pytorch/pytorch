@@ -1,6 +1,8 @@
 # Owner(s): ["module: unknown"]
 
 
+import collections
+
 import torch
 from torch.amp.autocast_mode import _get_autocast_dtypes
 from torch.testing._internal.autocast_test_lists import (
@@ -381,6 +383,42 @@ class TestTorchAutocast(TestCase):
         msg = f"Expected `device_type` of type `str`, got: `{type(dev)}`"
         with self.assertRaisesRegex(expected_exception=ValueError, expected_regex=msg):
             torch.autocast(device_type=dev)
+
+    def test_custom_fwd_cast_inputs_namedtuple(self):
+        Single = collections.namedtuple("Single", ["x"])
+        Pair = collections.namedtuple("Pair", ["x", "y"])
+        seen = []
+
+        class MyFn(torch.autograd.Function):
+            @staticmethod
+            @torch.amp.custom_fwd(device_type="cpu", cast_inputs=torch.bfloat16)
+            def forward(ctx, inp):
+                seen.append(inp)
+                return inp.x.clone()
+
+            @staticmethod
+            def backward(ctx, grad):
+                return None
+
+        for value in (Single(torch.randn(2)), Pair(torch.randn(2), torch.randn(2))):
+            with torch.autocast("cpu", dtype=torch.bfloat16):
+                MyFn.apply(value)
+            cast = seen[-1]
+            self.assertIs(type(cast), type(value))
+            for field in cast:
+                self.assertIsInstance(field, torch.Tensor)
+                self.assertEqual(field.dtype, torch.bfloat16)
+
+    def test_grad_scaler_scale_namedtuple(self):
+        Single = collections.namedtuple("Single", ["x"])
+        Pair = collections.namedtuple("Pair", ["x", "y"])
+        scaler = torch.amp.GradScaler("cpu", init_scale=2.0)
+        for value in (Single(torch.ones(2)), Pair(torch.ones(2), torch.full((2,), 3.0))):
+            scaled = scaler.scale(value)
+            self.assertIs(type(scaled), type(value))
+            for field, orig in zip(scaled, value, strict=True):
+                self.assertIsInstance(field, torch.Tensor)
+                self.assertEqual(field, orig * 2.0)
 
     def test_autocast_called_with_non_callable(self):
         """Test that autocast gives a clear error when misused as a function wrapper"""
