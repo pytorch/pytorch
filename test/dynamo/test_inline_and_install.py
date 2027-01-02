@@ -5,9 +5,10 @@ from torch._dynamo.testing import make_test_cls_with_patches
 
 
 try:
-    from . import test_export
+    from . import test_export, test_export_assume_constant
 except ImportError:
     import test_export
+    import test_export_assume_constant
 
 
 test_classes = {}
@@ -35,6 +36,7 @@ def make_dynamic_cls(cls):
 
 tests = [
     test_export.ExportTests,
+    test_export_assume_constant.ExportAssumeConstantTests,
 ]
 for test in tests:
     make_dynamic_cls(test)
