@@ -817,7 +817,7 @@ def forward(self, x, y):
 
         torch._dynamo.reset()
 
-        exported = torch._dynamo.export(func)(*inps)
+        exported = torch._dynamo.export(func, aten_graph=True)(*inps)
         out_graph = exported[0]
 
         dynamo_result = out_graph(*inps)
