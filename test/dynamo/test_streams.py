@@ -82,14 +82,6 @@ def compile_and_get_synchronize_device_args(sync, x):
 
 @instantiate_parametrized_tests
 class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
-    @unittest.skip("Needs graph break support with annotation context")
-    def test_stream_enter_exit_graph_break(self):
-        pass
-
-    @unittest.skip("Needs graph break support with annotation context")
-    def test_nested_stream_enter_exit_graph_break(self):
-        pass
-
     def test_is_marked_side_effectful(self):
         self.assertIn(
             torch.ops.streams.fork.default, torch.fx.node._side_effectful_functions
