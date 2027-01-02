@@ -10,6 +10,7 @@ from torch.nn import functional as F, init
 from torch.nn.common_types import _size_1_t, _size_2_t, _size_3_t
 from torch.nn.parameter import Parameter, UninitializedParameter
 
+from ._functions import _PaddedConv
 from .lazy import LazyModuleMixin
 from .module import Module
 from .utils import _pair, _reverse_repeat_tuple, _single, _triple
@@ -58,200 +59,8 @@ convolution_notes = {
 # `_PaddedConv` avoids retaining that padded activation until backward by
 # saving only the unpadded `input` (when `weight` requires grad), recomputing
 # `F.pad(input)` in backward for `grad_weight` and freeing it before computing
-# `grad_padded`, then folding boundary gradients in-place into the center slice.
-
-_CONV_FNS = {1: F.conv1d, 2: F.conv2d, 3: F.conv3d}
-
-
-def _fold_pad_grad(g: Tensor, pad: tuple[int, ...], mode: str) -> Tensor:
-    for i in range(len(pad) // 2):
-        dim = g.ndim - 1 - i
-        p_l, p_r = pad[2 * i], pad[2 * i + 1]
-        if p_l == 0 and p_r == 0:
-            continue
-        n = g.size(dim) - p_l - p_r
-        dst = g.narrow(dim, p_l, n)
-        if mode == "replicate":
-            if p_l:
-                left = g.narrow(dim, 0, p_l)
-                dst.narrow(dim, 0, 1).add_(
-                    left if p_l == 1 else left.sum(dim, keepdim=True)
-                )
-            if p_r:
-                right = g.narrow(dim, p_l + n, p_r)
-                dst.narrow(dim, n - 1, 1).add_(
-                    right if p_r == 1 else right.sum(dim, keepdim=True)
-                )
-        elif mode == "reflect":
-            if p_l:
-                left = g.narrow(dim, 0, p_l)
-                dst.narrow(dim, 1, p_l).add_(left if p_l == 1 else left.flip(dim))
-            if p_r:
-                right = g.narrow(dim, p_l + n, p_r)
-                dst.narrow(dim, n - 1 - p_r, p_r).add_(
-                    right if p_r == 1 else right.flip(dim)
-                )
-        elif mode == "circular":
-            if p_l:
-                dst.narrow(dim, n - p_l, p_l).add_(g.narrow(dim, 0, p_l))
-            if p_r:
-                dst.narrow(dim, 0, p_r).add_(g.narrow(dim, p_l + n, p_r))
-        else:
-            raise ValueError(f"Unsupported padding_mode: {mode}")
-        g = dst
-    return g
-
-
-class _PaddedConv(torch.autograd.Function):
-    generate_vmap_rule = True
-
-    @staticmethod
-    def forward(
-        input: Tensor,
-        weight: Tensor,
-        bias: Tensor | None,
-        pad: tuple[int, ...],
-        padding_mode: str,
-        stride: tuple[int, ...],
-        dilation: tuple[int, ...],
-        groups: int,
-    ) -> Tensor:
-        padded = F.pad(input, pad, mode=padding_mode)
-        ndim = len(stride)
-        return _CONV_FNS[ndim](
-            padded, weight, bias, stride, (0,) * ndim, dilation, groups
-        )
-
-    @staticmethod
-    def setup_context(ctx, inputs, output) -> None:
-        input, weight, bias, pad, padding_mode, stride, dilation, groups = inputs
-        ctx.save_for_backward(input if ctx.needs_input_grad[1] else None, weight)
-        ctx.input_shape = input.shape
-        ctx.input_dtype = input.dtype
-        ctx.bias_sizes = [bias.size(0)] if bias is not None else None
-        ctx.bias_dtype = bias.dtype if bias is not None else None
-        ctx.pad = pad
-        ctx.padding_mode = padding_mode
-        ctx.stride = stride
-        ctx.dilation = dilation
-        ctx.groups = groups
-
-    @staticmethod
-    def backward(ctx, grad_output: Tensor):
-        input, weight = ctx.saved_tensors
-        need_in, need_w, need_b = ctx.needs_input_grad[:3]
-        if not (need_in or need_w or need_b):
-            return (None,) * 8
-
-        zero_pad = [0] * len(ctx.stride)
-        dtype = grad_output.dtype
-        w_bwd = weight.to(dtype) if weight.dtype != dtype else weight
-        padded_shape = list(ctx.input_shape)
-        for i in range(len(ctx.pad) // 2):
-            padded_shape[-1 - i] += ctx.pad[2 * i] + ctx.pad[2 * i + 1]
-
-        grad_input = grad_weight = grad_bias = None
-
-        # Compute grad_weight/grad_bias first so `padded` is freed before `grad_padded`.
-        if need_w or need_b:
-            if need_w:
-                in_bwd = input.to(dtype) if input.dtype != dtype else input
-                padded = F.pad(in_bwd, ctx.pad, mode=ctx.padding_mode)
-            else:
-                padded = grad_output.new_empty(1).expand(padded_shape)
-            _, grad_weight, grad_bias = torch.ops.aten.convolution_backward(
-                grad_output,
-                padded,
-                w_bwd,
-                ctx.bias_sizes if need_b else None,
-                list(ctx.stride),
-                zero_pad,
-                list(ctx.dilation),
-                False,
-                zero_pad,
-                ctx.groups,
-                [False, need_w, need_b],
-            )
-            del padded
-
-        if need_in:
-            out_of_place = torch.is_grad_enabled() or (
-                torch._C._functorch.is_batchedtensor(grad_output)
-            )
-            dummy = (
-                grad_output.new_zeros(1) if out_of_place else grad_output.new_empty(1)
-            ).expand(padded_shape)
-            grad_padded, _, _ = torch.ops.aten.convolution_backward(
-                grad_output,
-                dummy,
-                w_bwd,
-                None,
-                list(ctx.stride),
-                zero_pad,
-                list(ctx.dilation),
-                False,
-                zero_pad,
-                ctx.groups,
-                [True, False, False],
-            )
-            src = grad_padded.clone() if out_of_place else grad_padded
-            grad_input = _fold_pad_grad(src, ctx.pad, ctx.padding_mode)
-            if not out_of_place and grad_padded.numel() > 2 * math.prod(
-                ctx.input_shape
-            ):
-                grad_input = grad_input.contiguous()
-            if grad_input.dtype != ctx.input_dtype:
-                grad_input = grad_input.to(ctx.input_dtype)
-
-        if grad_weight is not None and grad_weight.dtype != weight.dtype:
-            grad_weight = grad_weight.to(weight.dtype)
-        if (
-            grad_bias is not None
-            and ctx.bias_dtype is not None
-            and grad_bias.dtype != ctx.bias_dtype
-        ):
-            grad_bias = grad_bias.to(ctx.bias_dtype)
-
-        return (grad_input, grad_weight, grad_bias, None, None, None, None, None)
-
-
-@torch.jit.unused
-def _maybe_recompute_pad_conv(
-    conv: "_ConvNd", input: Tensor, weight: Tensor, bias: Tensor | None
-) -> Tensor | None:
-    if (
-        not torch.is_grad_enabled()
-        or torch.jit.is_tracing()
-        or torch.compiler.is_compiling()
-        or torch.autograd.forward_ad._current_level >= 0
-        or type(input) not in (Tensor, Parameter)
-        or type(weight) not in (Tensor, Parameter)
-        or (bias is not None and type(bias) not in (Tensor, Parameter))
-        or not (
-            input.requires_grad
-            or weight.requires_grad
-            or (bias is not None and bias.requires_grad)
-        )
-        or input.is_complex()
-        or weight.is_complex()
-        or (bias is not None and bias.is_complex())
-        or input.ndim not in (weight.ndim, weight.ndim - 1)
-    ):
-        return None
-    unbatched = input.ndim == weight.ndim - 1
-    if unbatched:
-        input = input.unsqueeze(0)
-    out = _PaddedConv.apply(
-        input,
-        weight,
-        bias,
-        tuple(conv._reversed_padding_repeated_twice),
-        conv.padding_mode,
-        conv.stride,
-        conv.dilation,
-        conv.groups,
-    )
-    return out.squeeze(0) if unbatched else out
+# `grad_padded` on CUDA Conv2d/3d, then folding boundary gradients back into a
+# dense tensor matching `input`'s suggested memory format.
 
 
 class _ConvNd(Module):
@@ -271,6 +80,52 @@ class _ConvNd(Module):
     def _conv_forward(  # type: ignore[empty-body]
         self, input: Tensor, weight: Tensor, bias: Tensor | None
     ) -> Tensor: ...
+
+    def _conv_forward_nonzero_pad(
+        self, input: Tensor, weight: Tensor, bias: Tensor | None
+    ) -> Tensor | None:
+        # See Note [Recomputing non-zero padding in Conv backward]
+        # Fall back to F.convNd(F.pad(...)) when autograd saves nothing
+        # (no_grad / grad-free inputs), for inference tensors (cannot be saved
+        # for backward), under JIT/compile/forward-AD, for complex inputs
+        # (handled by convNd's Gauss-trick decomposition), for Tensor
+        # subclasses (e.g. DTensor/FakeTensor/Proxy), or for invalid ndim.
+        if (
+            not torch.is_grad_enabled()
+            or torch.jit.is_tracing()
+            or torch.compiler.is_compiling()
+            or torch.autograd.forward_ad._current_level >= 0
+            or type(input) not in (Tensor, Parameter)
+            or type(weight) not in (Tensor, Parameter)
+            or (bias is not None and type(bias) not in (Tensor, Parameter))
+            or input.is_inference()
+            or weight.is_inference()
+            or (bias is not None and bias.is_inference())
+            or not (
+                input.requires_grad
+                or weight.requires_grad
+                or (bias is not None and bias.requires_grad)
+            )
+            or input.is_complex()
+            or weight.is_complex()
+            or (bias is not None and bias.is_complex())
+            or input.ndim not in (weight.ndim, weight.ndim - 1)
+        ):
+            return None
+        unbatched = input.ndim == weight.ndim - 1
+        if unbatched:
+            input = input.unsqueeze(0)
+        out = _PaddedConv.apply(
+            input,
+            weight,
+            bias,
+            tuple(self._reversed_padding_repeated_twice),
+            self.padding_mode,
+            self.stride,
+            self.dilation,
+            self.groups,
+        )
+        return out.squeeze(0) if unbatched else out
 
     in_channels: int
     _reversed_padding_repeated_twice: list[int]
@@ -568,7 +423,7 @@ class Conv1d(_ConvNd):
     def _conv_forward(self, input: Tensor, weight: Tensor, bias: Tensor | None):
         if self.padding_mode != "zeros":
             if not torch.jit.is_scripting():
-                out = _maybe_recompute_pad_conv(self, input, weight, bias)
+                out = self._conv_forward_nonzero_pad(input, weight, bias)
                 if out is not None:
                     return out
             return F.conv1d(
@@ -752,7 +607,7 @@ class Conv2d(_ConvNd):
     def _conv_forward(self, input: Tensor, weight: Tensor, bias: Tensor | None):
         if self.padding_mode != "zeros":
             if not torch.jit.is_scripting():
-                out = _maybe_recompute_pad_conv(self, input, weight, bias)
+                out = self._conv_forward_nonzero_pad(input, weight, bias)
                 if out is not None:
                     return out
             return F.conv2d(
@@ -926,7 +781,7 @@ class Conv3d(_ConvNd):
     def _conv_forward(self, input: Tensor, weight: Tensor, bias: Tensor | None):
         if self.padding_mode != "zeros":
             if not torch.jit.is_scripting():
-                out = _maybe_recompute_pad_conv(self, input, weight, bias)
+                out = self._conv_forward_nonzero_pad(input, weight, bias)
                 if out is not None:
                     return out
             return F.conv3d(

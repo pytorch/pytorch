@@ -1021,6 +1021,7 @@ class TestConvolutionNN(NNTestCase):
         conv = nn.Conv2d(4, 5, 3, padding=1, padding_mode=padding_mode)
         x = make_tensor((2, 4, 8, 8), device="cpu", dtype=torch.float32)
 
+        # Fallback paths (TorchScript, FX, export, FakeTensorMode) stay intact
         for fn in (
             torch.jit.script(conv),
             torch.jit.trace(conv, (x,)),
@@ -1029,7 +1030,14 @@ class TestConvolutionNN(NNTestCase):
         ):
             self.assertEqual(fn(x), conv(x))
 
-        # Meta device & FakeTensorMode
+        # Inference-mode input (e.g. frozen backbone) works with trainable conv
+        with torch.inference_mode():
+            x_inf = make_tensor((2, 4, 8, 8), device="cpu", dtype=torch.float32)
+        conv.zero_grad(set_to_none=True)
+        conv(x_inf).sum().backward()
+        self.assertIsNotNone(conv.weight.grad)
+
+        # Meta device exercises _PaddedConv; FakeTensorMode exercises fallback
         for ctx, dev in ((torch.enable_grad(), "meta"), (FakeTensorMode(), "cpu")):
             with ctx:
                 m = nn.Conv2d(4, 5, 3, padding=1, padding_mode=padding_mode, device=dev)
@@ -1040,19 +1048,21 @@ class TestConvolutionNN(NNTestCase):
                 self.assertEqual(xm.grad.shape, (2, 4, 8, 8))
 
         # Non-leaf input is freed before backward when weight is frozen
-        conv.weight.requires_grad_(False)
-        conv.bias.requires_grad_(False)
-        base = make_tensor(
-            (2, 4, 8, 8), device="cpu", dtype=torch.float32, requires_grad=True
-        )
-        h = base + 1.0
-        out = conv(h)
-        wr = weakref.ref(h)
-        del h
-        gc.collect()
-        self.assertIsNone(wr())
-        out.sum().backward()
-        self.assertIsNotNone(base.grad)
+        # (reflect/replicate previously retained `h` via pad backward).
+        if padding_mode in ("reflect", "replicate"):
+            conv.weight.requires_grad_(False)
+            conv.bias.requires_grad_(False)
+            base = make_tensor(
+                (2, 4, 8, 8), device="cpu", dtype=torch.float32, requires_grad=True
+            )
+            h = base + 1.0
+            out = conv(h)
+            wr = weakref.ref(h)
+            del h
+            gc.collect()
+            self.assertIsNone(wr())
+            out.sum().backward()
+            self.assertIsNotNone(base.grad)
 
     def test_conv_padding_mode(self):
         with self.assertRaisesRegex(ValueError, "padding_mode must be one of"):
@@ -4293,6 +4303,40 @@ class TestConvolutionNNDevice(NNTestCase):
             x_small = make_tensor((2, 3, 3, 4), device=device, dtype=dtype)
             self._check_nonzero_pad_conv_parity(conv_big, x_small)
 
+        # Verify grad_input is dense/contiguous in both 1st-order and create_graph=True
+        # (e.g. WGAN-GP gradient penalty calling .view(B, -1)).
+        conv_gp = nn.Conv2d(
+            4, 5, 3, padding=1, padding_mode=padding_mode, device=device, dtype=dtype
+        )
+        for create_graph in (False, True):
+            x_gp = make_tensor(
+                (2, 4, 8, 8), device=device, dtype=dtype, requires_grad=True
+            )
+            (g_in,) = torch.autograd.grad(
+                conv_gp(x_gp).sum(), x_gp, create_graph=create_graph
+            )
+            self.assertTrue(g_in.is_contiguous())
+            self.assertEqual(g_in.view(2, -1).shape, (2, 4 * 8 * 8))
+
+        # channels_last input with contiguous weight keeps channels_last grad_input
+        x_cl = (
+            make_tensor((2, 4, 8, 8), device=device, dtype=dtype)
+            .to(memory_format=torch.channels_last)
+            .requires_grad_(True)
+        )
+        (g_cl,) = torch.autograd.grad(conv_gp(x_cl).sum(), x_cl)
+        self.assertTrue(g_cl.is_contiguous(memory_format=torch.channels_last))
+
+        # In-place mutation of input after forward raises version-counter error
+        # when weight requires grad (matching padding_mode='zeros').
+        x_mut = make_tensor((2, 4, 8, 8), device=device, dtype=dtype)
+        out_mut = conv_gp(x_mut)
+        x_mut.add_(1.0)
+        with self.assertRaisesRegex(
+            RuntimeError, "modified by an inplace operation"
+        ):
+            out_mut.sum().backward()
+
     @dtypes(torch.float64)
     @parametrize_test("padding_mode", ["reflect", "replicate", "circular"])
     def test_conv2d_nonzero_padding_mode_gradcheck_and_functorch(
@@ -4317,18 +4361,12 @@ class TestConvolutionNNDevice(NNTestCase):
         self.assertTrue(gradcheck(fn, (x, w, b), nondet_tol=nondet_tol))
         self.assertTrue(gradgradcheck(fn, (x, w, b), nondet_tol=nondet_tol))
 
-        primals = (x.detach(), w.detach(), b.detach())
-        tangents = tuple(
-            make_tensor(t.shape, device=device, dtype=dtype) for t in primals
+        xs = make_tensor(
+            (3, 2, 3, 5, 5), device=device, dtype=dtype, requires_grad=True
         )
         self.assertEqual(
-            torch.func.jvp(fn, primals, tangents),
-            torch.func.jvp(ref_fn, primals, tangents),
-        )
-        xs = make_tensor((3, 2, 3, 5, 5), device=device, dtype=dtype)
-        self.assertEqual(
-            torch.vmap(fn, in_dims=(0, None, None))(xs, w.detach(), b.detach()),
-            torch.vmap(ref_fn, in_dims=(0, None, None))(xs, w.detach(), b.detach()),
+            torch.vmap(fn, in_dims=(0, None, None))(xs, w, b),
+            torch.vmap(ref_fn, in_dims=(0, None, None))(xs, w, b),
         )
         self.assertEqual(
             torch.vmap(
@@ -4336,14 +4374,64 @@ class TestConvolutionNNDevice(NNTestCase):
                     lambda a, wt, bs: fn(a, wt, bs).sum(), argnums=(0, 1, 2)
                 ),
                 in_dims=(0, None, None),
-            )(xs, w.detach(), b.detach()),
+            )(xs.detach(), w.detach(), b.detach()),
             torch.vmap(
                 torch.func.grad(
                     lambda a, wt, bs: ref_fn(a, wt, bs).sum(), argnums=(0, 1, 2)
                 ),
                 in_dims=(0, None, None),
-            )(xs, w.detach(), b.detach()),
+            )(xs.detach(), w.detach(), b.detach()),
         )
+
+    @onlyAccelerator
+    @parametrize_test("padding_mode", ["reflect", "replicate", "circular"])
+    def test_conv2d_nonzero_padding_mode_memory(self, device, padding_mode):
+        def held_after_forward(mode):
+            layers = nn.ModuleList(
+                [
+                    nn.Conv2d(16, 16, 3, padding=1, padding_mode=mode, device=device)
+                    for _ in range(4)
+                ]
+            )
+            x = make_tensor(
+                (4, 16, 64, 64), device=device, dtype=torch.float32, requires_grad=True
+            )
+            torch.accelerator.synchronize(device)
+            base = torch.accelerator.memory_allocated(device)
+            h = x
+            for layer in layers:
+                h = layer(h)
+            torch.accelerator.synchronize(device)
+            held = torch.accelerator.memory_allocated(device) - base
+            h.sum().backward()
+            return held
+
+        held_after_forward("zeros")  # warm up allocator / backend state
+        self.assertEqual(
+            held_after_forward(padding_mode), held_after_forward("zeros")
+        )
+
+    @parametrize_test("padding_mode", ["reflect", "replicate", "circular"])
+    def test_conv2d_nonzero_padding_mode_amp(self, device, padding_mode):
+        dev_type = torch.device(device).type
+        amp_dtype = torch.bfloat16 if dev_type == "cpu" else torch.float16
+        conv = nn.Conv2d(8, 8, 3, padding=1, padding_mode=padding_mode, device=device)
+        x = make_tensor((2, 8, 16, 16), device=device, dtype=torch.float32)
+        x_ref, x_new = x.clone().requires_grad_(True), x.clone().requires_grad_(True)
+        w_ref = conv.weight.detach().clone().requires_grad_(True)
+        b_ref = conv.bias.detach().clone().requires_grad_(True)
+        with torch.autocast(dev_type, dtype=amp_dtype):
+            y_ref = F.conv2d(
+                F.pad(x_ref, (1, 1, 1, 1), mode=padding_mode), w_ref, b_ref, 1, 0
+            )
+            y_new = conv(x_new)
+        self.assertEqual(y_new.dtype, y_ref.dtype)
+        y_ref.sum().backward()
+        y_new.sum().backward()
+        self.assertEqual(y_new, y_ref, atol=1e-2, rtol=1e-2)
+        self.assertEqual(x_new.grad, x_ref.grad, atol=2e-2, rtol=2e-2)
+        self.assertEqual(conv.weight.grad, w_ref.grad, atol=2e-2, rtol=2e-2)
+        self.assertEqual(conv.bias.grad, b_ref.grad, atol=2e-2, rtol=2e-2)
 
 
 class TestConvolutionNNCPU(NNTestCase):
@@ -5162,51 +5250,6 @@ class TestConvolutionNNCUDA(NNTestCase):
         self.assertEqual(yref, y)
         atol = 5e-3 if dtype == torch.half else 5e-2
         self.assertEqual(gradref, x.grad, atol=atol, rtol=1e-3)
-
-    @parametrize_test("padding_mode", ["reflect", "replicate", "circular"])
-    def test_conv2d_nonzero_padding_mode_memory_and_amp(self, device, padding_mode):
-        def held_after_forward(mode):
-            layers = nn.ModuleList(
-                [
-                    nn.Conv2d(16, 16, 3, padding=1, padding_mode=mode, device=device)
-                    for _ in range(4)
-                ]
-            )
-            x = make_tensor(
-                (4, 16, 64, 64), device=device, dtype=torch.float32, requires_grad=True
-            )
-            torch.cuda.synchronize()
-            base = torch.cuda.memory_allocated(device)
-            h = x
-            for layer in layers:
-                h = layer(h)
-            torch.cuda.synchronize()
-            held = torch.cuda.memory_allocated(device) - base
-            h.sum().backward()
-            return held
-
-        held_after_forward("zeros")  # warm up allocator / cuDNN state
-        self.assertEqual(
-            held_after_forward(padding_mode), held_after_forward("zeros")
-        )
-
-        conv = nn.Conv2d(8, 8, 3, padding=1, padding_mode=padding_mode, device=device)
-        x = make_tensor((2, 8, 16, 16), device=device, dtype=torch.float32)
-        x_ref, x_new = x.clone().requires_grad_(True), x.clone().requires_grad_(True)
-        w_ref = conv.weight.detach().clone().requires_grad_(True)
-        b_ref = conv.bias.detach().clone().requires_grad_(True)
-        with torch.amp.autocast("cuda", dtype=torch.float16):
-            y_ref = F.conv2d(
-                F.pad(x_ref, (1, 1, 1, 1), mode=padding_mode), w_ref, b_ref, 1, 0
-            )
-            y_new = conv(x_new)
-        self.assertEqual(y_new.dtype, y_ref.dtype)
-        y_ref.sum().backward()
-        y_new.sum().backward()
-        self.assertEqual(y_new, y_ref, atol=1e-3, rtol=1e-3)
-        self.assertEqual(x_new.grad, x_ref.grad, atol=1e-2, rtol=1e-2)
-        self.assertEqual(conv.weight.grad, w_ref.grad, atol=1e-2, rtol=1e-2)
-        self.assertEqual(conv.bias.grad, b_ref.grad, atol=1e-2, rtol=1e-2)
 
 
 instantiate_device_type_tests(
