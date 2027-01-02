@@ -14550,6 +14550,20 @@ class TestAutogradDeviceType(TestCase):
 
         torch.autograd.gradcheck(fn, (exponent,))
 
+    @parametrize("complex_self", [False, True])
+    @parametrize("p", [1, 2, 3, math.inf])
+    def test_dist_mixed_real_complex(self, device, complex_self, p):
+        # OpInfo doesn't naturally support input of mixed types, hence this test here.
+        real = torch.randn(2, 3, device=device, dtype=torch.double, requires_grad=True)
+        cplx = torch.randn(2, 3, device=device, dtype=torch.cdouble, requires_grad=True)
+        inputs = (cplx, real) if complex_self else (real, cplx)
+
+        def fn(x, other):
+            return torch.dist(x, other, p)
+
+        gradcheck(fn, inputs)
+        gradgradcheck(fn, inputs)
+
     def test_resize_version_bump(self, device):
         x = torch.rand((1,), device=device)
         y = torch.randn((3,), device=device)
