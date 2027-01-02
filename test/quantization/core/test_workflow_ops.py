@@ -24,6 +24,7 @@ from torch.testing._internal.common_quantized import (
 import torch.nn as nn
 
 # Standard library
+from contextlib import nullcontext
 import io
 import itertools
 import unittest
@@ -34,10 +35,10 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 import torch.testing._internal.hypothesis_utils as hu
 hu.assert_deadline_disabled()
-from torch.testing._internal.common_cuda import TEST_CUDA
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     TestCase,
+    parametrize,
     skipIfTorchDynamo,
 )
 
@@ -364,20 +365,10 @@ class _LearnableFakeQuantizeTestMixin:
                 zero_point.grad.data.zero_()
 
 
-class TestFakeQuantizeOps(_LearnableFakeQuantizeTestMixin, TestCase):
-    @given(X=hu.tensor(shapes=hu.array_shapes(1, 5,),
-                       elements=hu.floats(-1e3, 1e3, allow_nan=False, allow_infinity=False),
-                       qparams=hu.qparams(dtypes=torch.quint8)))
-    def test_learnable_backward_per_tensor_cpu(self, X):
-        torch.random.manual_seed(NP_RANDOM_SEED)
-        X, (_, _, _) = X
-        scale_base = torch.normal(mean=0, std=1, size=(1,)).clamp(1e-4, 100)
-        zero_point_base = torch.normal(mean=0, std=128, size=(1,))
-        self._test_learnable_backward_per_tensor(
-            X, 'cpu', scale_base, zero_point_base)
+class TestFakeQuantizeOpsPerTensor(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
 
-    @given(device=st.sampled_from(['cpu', 'cuda'] if torch.cuda.is_available() else ['cpu']),
-           X=hu.tensor(shapes=hu.array_shapes(1, 5,),
+    @given(X=hu.tensor(shapes=hu.array_shapes(1, 5,),
                        qparams=hu.qparams(dtypes=torch.quint8)))
     def test_forward_per_tensor(self, device, X):
         r"""Tests the forward path of the FakeQuantizePerTensorAffine op.
@@ -393,8 +384,7 @@ class TestFakeQuantizeOps(_LearnableFakeQuantizeTestMixin, TestCase):
             X, scale, zero_point, quant_min, quant_max)
         np.testing.assert_allclose(Y, Y_prime.cpu(), rtol=tolerance, atol=tolerance)
 
-    @given(device=st.sampled_from(['cpu', 'cuda'] if torch.cuda.is_available() else ['cpu']),
-           X=hu.tensor(shapes=hu.array_shapes(1, 5,),
+    @given(X=hu.tensor(shapes=hu.array_shapes(1, 5,),
                        qparams=hu.qparams(dtypes=torch.quint8)))
     @unittest.skip("temporarily disable the test")
     def test_backward_per_tensor(self, device, X):
@@ -416,16 +406,55 @@ class TestFakeQuantizeOps(_LearnableFakeQuantizeTestMixin, TestCase):
         Y_prime.backward(dout)
         np.testing.assert_allclose(dX.cpu(), X.grad.cpu().detach().numpy(), rtol=tolerance, atol=tolerance)
 
-    def test_forward_backward_per_tensor_with_amp(self):
+    @parametrize("use_amp", [False, True])
+    def test_qat_forward_backward_per_tensor(self, device, use_amp):
+        device_type = torch.device(device).type
         net = nn.Sequential(nn.Conv2d(1, 1, 3))
         net.qconfig = torch.ao.quantization.get_default_qat_qconfig('fbgemm')
-        net_prep = torch.ao.quantization.prepare_qat(net)
+        if use_amp:
+            if not torch.amp.autocast_mode.is_autocast_available(device_type):
+                self.skipTest(f"Autocast is unavailable on {device_type}")
+            # The fused observer expects FP32 activations on CPU.
+            net.qconfig = torch.ao.quantization.QConfig(
+                activation=torch.ao.quantization.default_fake_quant, weight=net.qconfig.weight
+            )
 
-        with torch.cuda.amp.autocast():
-            x = torch.randn(4, 1, 5, 5)
-            out = net_prep(x).sum()
-            out.backward()
-            self.assertTrue(net_prep[0].weight.grad is not None)
+        net_prep = torch.ao.quantization.prepare_qat(net).to(device)
+        x = torch.randn(4, 1, 5, 5, device=device)
+        with torch.autocast(device_type) if use_amp else nullcontext():
+            out = net_prep(x)
+        self.assertEqual(out.dtype, torch.get_autocast_dtype(device_type) if use_amp else x.dtype)
+        out.sum().backward()
+        self.assertIsNotNone(net_prep[0].weight.grad)
+
+    @skipIfTorchDynamo("Not a suitable test for TorchDynamo")
+    @given(dtype=st.sampled_from([torch.float, torch.float64, torch.half, torch.bfloat16]))
+    def test_fake_quantize_per_tensor_affine_inf(self, device, dtype) -> None:
+        # https://github.com/pytorch/pytorch/issues/154328
+        input_tensor = torch.tensor([torch.inf], dtype=dtype).to(device)
+        scale = 0.01
+        zero_point = 0
+        quant_min = 0
+        quant_max = 255
+        result = torch.fake_quantize_per_tensor_affine(input_tensor, scale, zero_point, quant_min, quant_max)
+        ref_result = (min(quant_max, max(quant_min, torch.round(input_tensor / scale) + zero_point)) - zero_point) * scale
+        ref_result = torch.Tensor([ref_result]).to(dtype).to(device)
+        self.assertEqual(result, ref_result)
+
+
+class TestFakeQuantizeOps(_LearnableFakeQuantizeTestMixin, TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    @given(X=hu.tensor(shapes=hu.array_shapes(1, 5,),
+                       elements=hu.floats(-1e3, 1e3, allow_nan=False, allow_infinity=False),
+                       qparams=hu.qparams(dtypes=torch.quint8)))
+    def test_learnable_backward_per_tensor_cpu(self, X):
+        torch.random.manual_seed(NP_RANDOM_SEED)
+        X, (_, _, _) = X
+        scale_base = torch.normal(mean=0, std=1, size=(1,)).clamp(1e-4, 100)
+        zero_point_base = torch.normal(mean=0, std=128, size=(1,))
+        self._test_learnable_backward_per_tensor(
+            X, 'cpu', scale_base, zero_point_base)
 
     def test_forward_per_tensor_half_precision_numerics(self):
         scale = .1
@@ -453,7 +482,11 @@ class TestFakeQuantizeOps(_LearnableFakeQuantizeTestMixin, TestCase):
         Y3r = _fake_quantize_per_tensor_affine_reference(X3, scale, zero, mini, maxi)
         self.assertEqual(Y3, Y3r, rtol=tolerance, atol=tolerance)
 
-    def _test_forward_per_tensor_cachemask_impl(self, device):
+
+class TestFakeQuantizeOpsPerTensorQParams(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def test_forward_per_tensor_cachemask(self, device):
         float_types = (torch.float32, torch.float16, torch.float64, torch.bfloat16)
         torch_types = (torch.qint8, torch.quint8)
         Xs = (torch.randn(4, 8, device=device), torch.randn(4, 16, device=device)[:, ::2])
@@ -475,16 +508,7 @@ class TestFakeQuantizeOps(_LearnableFakeQuantizeTestMixin, TestCase):
             self.assertEqual(Y_test, Y_ref, rtol=tolerance, atol=tolerance)
             self.assertTrue(Y_test.dtype == float_type)
 
-    def test_forward_per_tensor_cachemask_cpu(self):
-        device = torch.device('cpu')
-        self._test_forward_per_tensor_cachemask_impl(device)
-
-    @unittest.skipIf(not TEST_CUDA, "No gpu is not available.")
-    def test_forward_per_tensor_cachemask_cuda(self):
-        device = torch.device('cuda')
-        self._test_forward_per_tensor_cachemask_impl(device)
-
-    def _test_backward_per_tensor_cachemask_impl(self, device):
+    def test_backward_per_tensor_cachemask(self, device):
         float_types = (torch.float32, torch.float16, torch.float64)
         torch_types = (torch.qint8, torch.quint8)
         tensor_qparams = (True, False)
@@ -515,18 +539,7 @@ class TestFakeQuantizeOps(_LearnableFakeQuantizeTestMixin, TestCase):
             self.assertEqual(dX, X.grad)
             self.assertTrue(X.grad.dtype == float_type)
 
-    def test_backward_per_tensor_cachemask_cpu(self):
-        device = torch.device('cpu')
-        self._test_backward_per_tensor_cachemask_impl(device)
-
-    @unittest.skipIf(not TEST_CUDA, "No gpu is not available.")
-    def test_backward_per_tensor_cachemask_cuda(self):
-        device = torch.device('cuda')
-        self._test_backward_per_tensor_cachemask_impl(device)
-
-
-    @given(device=st.sampled_from(['cpu', 'cuda'] if torch.cuda.is_available() else ['cpu']),
-           X=hu.tensor(shapes=hu.array_shapes(1, 5,),
+    @given(X=hu.tensor(shapes=hu.array_shapes(1, 5,),
                        qparams=hu.qparams(dtypes=[torch.quint8])),
            )
     def test_fq_module_per_tensor(self, device, X):
@@ -552,8 +565,7 @@ class TestFakeQuantizeOps(_LearnableFakeQuantizeTestMixin, TestCase):
         dX = _fake_quantize_per_tensor_affine_grad_reference(dout, X, fq_module.scale, fq_module.zero_point, quant_min, quant_max)
         np.testing.assert_allclose(dX.cpu().numpy(), X.grad.cpu().detach().numpy(), rtol=tolerance, atol=tolerance)
 
-    @given(device=st.sampled_from(['cpu', 'cuda'] if torch.cuda.is_available() else ['cpu']),
-           X=hu.tensor(shapes=hu.array_shapes(1, 5,),
+    @given(X=hu.tensor(shapes=hu.array_shapes(1, 5,),
                        qparams=hu.qparams(dtypes=torch.quint8)))
     def test_fixed_qparams_fq_module(self, device, X):
         X, (scale, zero_point, torch_type) = X
@@ -567,6 +579,10 @@ class TestFakeQuantizeOps(_LearnableFakeQuantizeTestMixin, TestCase):
         fq_module(X)
         self.assertEqual(fixed_scale, fq_module.scale)
         self.assertEqual(fixed_zero_point, fq_module.zero_point)
+
+
+class TestFakeQuantizeOpsModule(TestCase):
+    hw_classification = HardwareClassification.GENERIC
 
     def test_fq_serializable_per_tensor(self):
         observer = default_observer
@@ -667,8 +683,11 @@ class TestFakeQuantizeOps(_LearnableFakeQuantizeTestMixin, TestCase):
             zero_point_shape_before, zero_point_shape_after,
             msg="FakeQuant zero_point shape must stay consistent")
 
-    @given(device=st.sampled_from(['cpu', 'cuda'] if torch.cuda.is_available() else ['cpu']),
-           X=hu.per_channel_tensor(shapes=hu.array_shapes(1, 5,),
+
+class TestFakeQuantizeOpsPerChannelForward(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @given(X=hu.per_channel_tensor(shapes=hu.array_shapes(1, 5,),
            qparams=hu.qparams(dtypes=torch.quint8)))
     def test_forward_per_channel(self, device, X):
         r"""Tests the forward path of the FakeQuantizePerTensorAffine op.
@@ -686,7 +705,7 @@ class TestFakeQuantizeOps(_LearnableFakeQuantizeTestMixin, TestCase):
             X, scale, zero_point, axis, quant_min, quant_max)
         np.testing.assert_allclose(Y, Y_prime.cpu(), rtol=tolerance, atol=tolerance)
 
-    def _test_forward_per_channel_cachemask_impl(self, device):
+    def test_forward_per_channel_cachemask(self, device):
         torch_types = (torch.qint8, torch.quint8)
         float_types = (torch.float32, torch.float16, torch.float64, torch.bfloat16)
         zero_point_types = (torch.int, torch.float32, torch.float16)
@@ -709,12 +728,9 @@ class TestFakeQuantizeOps(_LearnableFakeQuantizeTestMixin, TestCase):
             torch.testing.assert_close(Y, Y_prime.cpu(), rtol=tolerance, atol=tolerance)
             self.assertTrue(Y.dtype == float_type)
 
-    def test_forward_per_channel_cachemask_cpu(self):
-        self._test_forward_per_channel_cachemask_impl('cpu')
 
-    @unittest.skipIf(not TEST_CUDA, "No gpu is not available.")
-    def test_forward_per_channel_cachemask_cuda(self):
-        self._test_forward_per_channel_cachemask_impl('cuda')
+class TestFakeQuantizeOpsPerChannelHalfPrecision(TestCase):
+    hw_classification = HardwareClassification.GENERIC
 
     def test_forward_per_channel_half_precision_numerics(self):
         scale = torch.randn(5).abs()
@@ -745,31 +761,34 @@ class TestFakeQuantizeOps(_LearnableFakeQuantizeTestMixin, TestCase):
         Y3r = _fake_quantize_per_channel_affine_reference(X3, scale, zero, axis, mini, maxi)
         self.assertEqual(Y3, Y3r, rtol=tolerance, atol=tolerance)
 
+
+class TestFakeQuantizeOpsPerChannel(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @given(X=hu.per_channel_tensor(shapes=hu.array_shapes(1, 5,),
            qparams=hu.qparams(dtypes=torch.quint8)))
-    def test_fake_quant_per_channel_qparam_range(self, X):
+    def test_fake_quant_per_channel_qparam_range(self, device, X):
         X, (scale, zero_point, axis, torch_type) = X
         quant_min = torch.iinfo(torch_type).min
         quant_max = torch.iinfo(torch_type).max
 
-        for device in ['cpu', 'cuda'] if torch.cuda.is_available() else ['cpu']:
-            X = to_tensor(X, device)
-            scale = to_tensor(scale, device)
+        X = to_tensor(X, device)
+        scale = to_tensor(scale, device)
 
-            # Ensure that zero_point < quant_min.
-            zero_point = torch.full(zero_point.shape, -1 - quant_min).to(dtype=torch.int32, device=device)
+        # Ensure that zero_point < quant_min.
+        zero_point = torch.full(zero_point.shape, -1 - quant_min).to(dtype=torch.int32, device=device)
 
-            # For non-float zero_point, fakequant requires zero_point between quant_min and quant_max.
-            with self.assertRaisesRegex(RuntimeError, "`zero_point` must be between `quant_min` and `quant_max`."):
-                Y = torch.fake_quantize_per_channel_affine(X, scale, zero_point, axis, quant_min, quant_max)
+        # For non-float zero_point, fakequant requires zero_point between quant_min and quant_max.
+        with self.assertRaisesRegex(RuntimeError, "`zero_point` must be between `quant_min` and `quant_max`."):
+            Y = torch.fake_quantize_per_channel_affine(X, scale, zero_point, axis, quant_min, quant_max)
 
-            # For float zero_point, fakequant can be outside quant_min and quant_max.
-            for zero_point_dtype in [torch.float32, torch.float16]:
-                zero_point = zero_point.to(dtype=zero_point_dtype)
-                Y = torch.fake_quantize_per_channel_affine(X, scale, zero_point, axis, quant_min, quant_max)
-                Y_ref = _fake_quantize_per_channel_affine_reference(X.cpu(), scale.cpu(), zero_point.cpu(),
-                                                                    axis, quant_min, quant_max)
-                np.testing.assert_allclose(Y.cpu().numpy(), Y_ref.cpu().numpy(), rtol=tolerance, atol=tolerance)
+        # For float zero_point, fakequant can be outside quant_min and quant_max.
+        for zero_point_dtype in [torch.float32, torch.float16]:
+            zero_point = zero_point.to(dtype=zero_point_dtype)
+            Y = torch.fake_quantize_per_channel_affine(X, scale, zero_point, axis, quant_min, quant_max)
+            Y_ref = _fake_quantize_per_channel_affine_reference(X.cpu(), scale.cpu(), zero_point.cpu(),
+                                                                axis, quant_min, quant_max)
+            np.testing.assert_allclose(Y.cpu().numpy(), Y_ref.cpu().numpy(), rtol=tolerance, atol=tolerance)
 
     def _test_learnable_forward_per_channel(self, X_base, device, scale_base, zero_point_base, axis):
         r"""Tests the forward path of the learnable FakeQuantizePerTensorAffine op.
@@ -793,35 +812,34 @@ class TestFakeQuantizeOps(_LearnableFakeQuantizeTestMixin, TestCase):
                     torch.allclose(Y, Y_prime, rtol=tolerance, atol=tolerance),
                     "Expected kernel forward function to have results match the reference forward function")
 
-    @given(X=hu.per_channel_tensor(shapes=hu.array_shapes(1, 5,),
-                                   qparams=hu.qparams(dtypes=torch.quint8)))
-    def test_learnable_forward_per_channel_cpu(self, X):
+    @given(data=st.data())
+    def test_learnable_forward_per_channel(self, device, data):
         torch.random.manual_seed(NP_RANDOM_SEED)
-        X, (_, _, axis, _) = X
-        X_base = torch.tensor(X).to('cpu')
-        channel_size = X_base.size(axis)
-        scale_base = torch.normal(mean=0, std=1, size=(channel_size,)).clamp(1e-4, 100)
-        zero_point_base = torch.normal(mean=0, std=128, size=(channel_size,))
-        self._test_learnable_forward_per_channel(
-            X_base, 'cpu', scale_base, zero_point_base, axis)
+        if device == "cpu":
+            X, (_, _, axis, _) = data.draw(hu.per_channel_tensor(
+                shapes=hu.array_shapes(1, 5,),
+                qparams=hu.qparams(dtypes=torch.quint8)))
+            X_base = torch.tensor(X).to(device)
+            channel_size = X_base.size(axis)
+            scale_base = torch.normal(mean=0, std=1, size=(channel_size,)).clamp(1e-4, 100)
+            zero_point_base = torch.normal(mean=0, std=128, size=(channel_size,))
+            self._test_learnable_forward_per_channel(
+                X_base, device, scale_base, zero_point_base, axis)
+            return
 
-    @unittest.skipIf(not TEST_CUDA, "No gpu is not available.")
-    def test_learnable_forward_per_channel_cuda(self):
-        torch.random.manual_seed(NP_RANDOM_SEED)
         shape = (2, 1, 2, 10)
         axis = 1
 
         for dtype in [torch.float32, torch.bfloat16]:
-            X_base = torch.randn(shape, device="cuda").to(dtype)
+            X_base = torch.randn(shape, device=device).to(dtype)
             channel_size = X_base.size(axis)
             scale_base = torch.normal(mean=0, std=1, size=(channel_size,)).clamp(1e-4, 100).to(dtype)
             zero_point_base = torch.normal(mean=0, std=128, size=(channel_size,)).to(dtype)
 
             self._test_learnable_forward_per_channel(
-                X_base, 'cuda', scale_base, zero_point_base, axis)
+                X_base, device, scale_base, zero_point_base, axis)
 
-    @given(device=st.sampled_from(['cpu', 'cuda'] if torch.cuda.is_available() else ['cpu']),
-           X=hu.per_channel_tensor(shapes=hu.array_shapes(1, 5,),
+    @given(X=hu.per_channel_tensor(shapes=hu.array_shapes(1, 5,),
            qparams=hu.qparams(dtypes=torch.quint8)))
     @unittest.skip(
         "this is broken without changes to any relevant code, "
@@ -848,7 +866,7 @@ class TestFakeQuantizeOps(_LearnableFakeQuantizeTestMixin, TestCase):
             Y_prime.backward(dout)
             np.testing.assert_allclose(dX.cpu().detach().numpy(), X.grad.cpu().detach().numpy(), rtol=tolerance, atol=tolerance)
 
-    def _test_backward_per_channel_cachemask_impl(self, device):
+    def test_backward_per_channel_cachemask(self, device):
         torch_types = (torch.qint8, torch.quint8)
         float_types = (torch.float32, torch.float16, torch.float64)
         zero_point_types = (torch.int, torch.float32, torch.float16)
@@ -877,13 +895,6 @@ class TestFakeQuantizeOps(_LearnableFakeQuantizeTestMixin, TestCase):
                     f"Expected X.grad.dtype to be {float_type}, got {X.grad.dtype}"
                 )
 
-
-    def test_backward_per_channel_cachemask_cpu(self):
-        self._test_backward_per_channel_cachemask_impl('cpu')
-
-    @unittest.skipIf(not TEST_CUDA, "No gpu is not available.")
-    def test_backward_per_channel_cachemask_cuda(self):
-        self._test_backward_per_channel_cachemask_impl('cuda')
 
     def _test_learnable_backward_per_channel(self, X_base, device, scale_base, zero_point_base, axis, dtype=torch.float32):
         r"""Tests the backward path of the learnable FakeQuantizePerTensorAffine op.
@@ -935,44 +946,47 @@ class TestFakeQuantizeOps(_LearnableFakeQuantizeTestMixin, TestCase):
                 scale_curr.grad.data.zero_()
                 zero_point_curr.grad.data.zero_()
 
-    @given(X=hu.per_channel_tensor(shapes=hu.array_shapes(2, 5,),
-                                   qparams=hu.qparams(dtypes=torch.quint8)))
-    @unittest.skip(
+    @skipCPUIf(True,
         "this is broken without changes to any relevant code, "
         "we need to remove hypothesis testing in CI")
-    def test_learnable_backward_per_channel_cpu(self, X):
+    @given(data=st.data())
+    def test_learnable_backward_per_channel(self, device, data):
         torch.random.manual_seed(NP_RANDOM_SEED)
-        X, (_, _, axis, _) = X
-        X_base = torch.tensor(X).to('cpu')
-        channel_size = X_base.size(axis)
-        scale_base = torch.normal(mean=0, std=1, size=(channel_size,)).clamp(1e-4, 100)
-        zero_point_base = torch.normal(mean=0, std=128, size=(channel_size,))
-        self._test_learnable_backward_per_channel(
-            X_base, 'cpu', scale_base, zero_point_base, axis)
-
-    @unittest.skipIf(not TEST_CUDA, "No gpu is not available.")
-    def test_learnable_backward_per_channel_cuda(self):
-        torch.random.manual_seed(NP_RANDOM_SEED)
+        if device == "cpu":
+            X, (_, _, axis, _) = data.draw(hu.per_channel_tensor(
+                shapes=hu.array_shapes(2, 5,),
+                qparams=hu.qparams(dtypes=torch.quint8)))
+            X_base = torch.tensor(X).to(device)
+            channel_size = X_base.size(axis)
+            scale_base = torch.normal(mean=0, std=1, size=(channel_size,)).clamp(1e-4, 100)
+            zero_point_base = torch.normal(mean=0, std=128, size=(channel_size,))
+            self._test_learnable_backward_per_channel(
+                X_base, device, scale_base, zero_point_base, axis)
+            return
 
         x_shape = (2, 1)
         scale_shape = (2,)
         zero_point_shape = (2,)
         axis = 0
         for dtype in [torch.bfloat16, torch.float32]:
-            X_base = torch.randn(x_shape, dtype=dtype, device='cuda')
-            scale_base = torch.randn(scale_shape, dtype=dtype, device='cuda')
-            zero_point_base = torch.randint(0, 10, zero_point_shape, device='cuda').to(dtype=dtype)
+            X_base = torch.randn(x_shape, dtype=dtype, device=device)
+            scale_base = torch.randn(scale_shape, dtype=dtype, device=device)
+            zero_point_base = torch.randint(0, 10, zero_point_shape, device=device).to(dtype=dtype)
             self._test_learnable_backward_per_channel(
-                X_base, 'cuda', scale_base, zero_point_base, axis, dtype
+                X_base, device, scale_base, zero_point_base, axis, dtype
             )
 
-    def test_numerical_consistency_per_tensor(self):
-        self._test_numerical_consistency('per_tensor')
 
-    def test_numerical_consistency_per_channel(self):
-        self._test_numerical_consistency('per_channel')
+class TestFakeQuantizeOpsNumerics(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
 
-    def _test_numerical_consistency(self, test_type):
+    def test_numerical_consistency_per_tensor(self, device):
+        self._test_numerical_consistency('per_tensor', device)
+
+    def test_numerical_consistency_per_channel(self, device):
+        self._test_numerical_consistency('per_channel', device)
+
+    def _test_numerical_consistency(self, test_type, device):
         r"""Comparing numerical consistency between quantize/dequantize op and the fake quantize op across devices and dtypes
         """
         torch.random.manual_seed(NP_RANDOM_SEED)
@@ -982,10 +996,9 @@ class TestFakeQuantizeOps(_LearnableFakeQuantizeTestMixin, TestCase):
             zero_types = [torch.int, torch.float, torch.float16]
         else:
             zero_types = [torch.int]
-        devices = [torch.device('cpu'), torch.device('cuda')] if torch.cuda.is_available() else [torch.device('cpu')]
         axis = 1
         for _ in range(20):
-            for torch_type, float_type, device, zero_type in itertools.product(torch_types, float_types, devices, zero_types):
+            for torch_type, float_type, zero_type in itertools.product(torch_types, float_types, zero_types):
                 X = torch.randn(3, 3, device=device).to(float_type)
                 scales = (10 * torch.randn(3, device=device)).abs()
                 scale = scales.mean().to(float).item()
@@ -1012,6 +1025,10 @@ class TestFakeQuantizeOps(_LearnableFakeQuantizeTestMixin, TestCase):
                         Y, Y_prime, "Difference found between dequant+quant_per_channel and fake_quantize_per_channel")
                 self.assertTrue(test_was_run)
 
+
+class TestFakeQuantizeOpsPerChannelDtypes(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     @skipIfTorchDynamo("Not a suitable test for TorchDynamo")
     def test_fake_quantize_per_channel_affine_scale_dtypes(self):
         """
@@ -1034,21 +1051,6 @@ class TestFakeQuantizeOps(_LearnableFakeQuantizeTestMixin, TestCase):
                 torch.fake_quantize_per_channel_affine(
                     input, scale, zero_point, axis, quant_min, quant_max
                 )
-
-    @skipIfTorchDynamo("Not a suitable test for TorchDynamo")
-    @given(dtype=st.sampled_from([torch.float, torch.float64, torch.half, torch.bfloat16]),
-           device=st.sampled_from(['cpu', 'cuda'] if torch.cuda.is_available() else ['cpu']))
-    def test_fake_quantize_per_tensor_affine_inf(self, dtype, device) -> None:
-        # https://github.com/pytorch/pytorch/issues/154328
-        input_tensor = torch.tensor([torch.inf], dtype=dtype).to(device)
-        scale = 0.01
-        zero_point = 0
-        quant_min = 0
-        quant_max = 255
-        result = torch.fake_quantize_per_tensor_affine(input_tensor, scale, zero_point, quant_min, quant_max)
-        ref_result = (min(quant_max, max(quant_min, torch.round(input_tensor / scale) + zero_point)) - zero_point) * scale
-        ref_result = torch.Tensor([ref_result]).to(dtype).to(device)
-        self.assertEqual(result, ref_result)
 
 
 class TestFakeQuantizeOpsLearnablePerTensor(_LearnableFakeQuantizeTestMixin, TestCase):
@@ -1346,7 +1348,12 @@ class TestFusedObsFakeQuantDevice(TestCase):
         self.assertEqual(dX, x.grad)
         self.assertTrue(x.grad.dtype == torch.float32)
 
+instantiate_device_type_tests(TestFakeQuantizeOpsPerTensor, globals(), allow_xpu=True)
 instantiate_device_type_tests(TestFakeQuantizeOpsLearnablePerTensor, globals(), allow_xpu=True)
+instantiate_device_type_tests(TestFakeQuantizeOpsPerTensorQParams, globals(), allow_xpu=True)
+instantiate_device_type_tests(TestFakeQuantizeOpsPerChannelForward, globals(), allow_xpu=True)
+instantiate_device_type_tests(TestFakeQuantizeOpsPerChannel, globals(), allow_xpu=True)
+instantiate_device_type_tests(TestFakeQuantizeOpsNumerics, globals(), allow_xpu=True)
 instantiate_device_type_tests(TestFusedObsFakeQuantDevice, globals(), allow_xpu=True)
 if __name__ == '__main__':
     raise RuntimeError("This test file is not meant to be run directly, use:\n\n"
