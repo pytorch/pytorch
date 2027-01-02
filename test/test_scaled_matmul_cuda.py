@@ -54,6 +54,7 @@ from torch.testing._internal.common_device_type import (
     skipCUDAIf,
     skipMPS,
     skipXPU,
+    skipXPUIf,
     skipCUDAIfNotRocm,
 )
 
@@ -3010,6 +3011,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
                 raise AssertionError(f"sqnr {sqnr.item()} should be > {approx_match_sqnr_target}")
 
     @onlyAccelerator
+    @skipXPUIf(True, "MXFP8 special e8m0 scale encodings are not supported by XPU oneDNN")
     @unittest.skipIf(not PLATFORM_SUPPORTS_MX_GEMM, mx_skip_msg)
     @parametrize("M", [2, 31, 128])
     def test_blockwise_mxfp8_special_scales(self, M, device) -> None:
