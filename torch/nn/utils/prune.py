@@ -1105,6 +1105,7 @@ def global_unstructured(
     # ensure parameters is a list or generator of tuples
     if not isinstance(parameters, Iterable):
         raise TypeError("global_unstructured(): parameters is not an Iterable")
+    parameters = list(parameters)
 
     importance_scores = importance_scores if importance_scores is not None else {}
     if not isinstance(importance_scores, dict):
