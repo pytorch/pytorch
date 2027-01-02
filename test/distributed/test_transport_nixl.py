@@ -1824,6 +1824,46 @@ class TestNIXLTransport(TransportTestMixin, TestCase):
                 self.assertFalse(waiter.is_alive())
         self.assertEqual([str(error) for error in errors], ["transport is closed"] * 4)
 
+    def test_wait_notifications_async_yields_while_lock_held(self):
+        first, second = self.make_transport_pair()
+        lock_acquired = threading.Event()
+        release_lock = threading.Event()
+
+        def hold_lock():
+            with second._operation_lock:
+                lock_acquired.set()
+                release_lock.wait(30)
+
+        holder = threading.Thread(target=hold_lock)
+        holder.start()
+
+        async def run():
+            waiting = asyncio.create_task(second.wait_notifications_async(timeout=5))
+            try:
+                # The notification waiter gets one turn while the holder
+                # still owns the lock. This coroutine must then resume.
+                await asyncio.sleep(0)
+                self.assertTrue(second._operation_lock.locked())
+                self.assertFalse(waiting.done())
+                release_lock.set()
+                first.send_notification(second.peer_id, b"unblocked").wait()
+                self.assertEqual(await waiting, [(first.peer_id, b"unblocked")])
+            finally:
+                release_lock.set()
+                if not waiting.done():
+                    waiting.cancel()
+                await asyncio.gather(waiting, return_exceptions=True)
+
+        try:
+            self.assertTrue(lock_acquired.wait(30))
+            asyncio.run(run())
+        finally:
+            release_lock.set()
+            holder.join(30)
+            self.assertFalse(holder.is_alive())
+            first.close()
+            second.close()
+
 
 if __name__ == "__main__":
     run_tests()

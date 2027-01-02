@@ -14,6 +14,7 @@ from importlib import import_module
 from queue import Empty, SimpleQueue
 from threading import Condition, current_thread, Lock, Thread
 from typing import Any, cast, Literal, TYPE_CHECKING
+from typing_extensions import override
 
 import torch
 
@@ -298,10 +299,13 @@ class NIXLTransport(Transport):
 
     @asynccontextmanager
     async def _locked_async(self, deadline: float):
+        delay = 1e-6
         while not self._operation_lock.acquire(blocking=False):
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise TimeoutError("transport lock wait timed out")
-            await asyncio.sleep(0)
+            await asyncio.sleep(min(delay, remaining))
+            delay = min(delay * 2, 1e-3)
         try:
             yield
         finally:
@@ -418,7 +422,6 @@ class NIXLTransport(Transport):
         This first takes the transport lock, which serializes NIXL calls, and
         waits up to the transport's default timeout for it whatever ``timeout``
         is, even ``timeout=0``, raising ``TimeoutError`` if it stays busy.
-        Returning early instead would let transfers starve asyncio waiters.
         """
         timeout = self._timeout if timeout is None else timeout
         _validate_timeout(timeout)
@@ -451,6 +454,36 @@ class NIXLTransport(Transport):
                 finally:
                     self._draining = False
                     self._progress_cv.notify_all()
+
+    @override
+    async def wait_notifications_async(
+        self, *, timeout: float | None = None
+    ) -> list[Notification]:
+        """See ``Transport.wait_notifications_async``.
+
+        Each poll can wait up to the transport's default timeout for the
+        lock, even when ``timeout=0``, and raises ``TimeoutError`` if the lock
+        stays busy. Waiting for the lock lets notifications make progress
+        under transfer contention. Lock waits and notification polling both
+        yield to the asyncio event loop.
+        """
+        _validate_timeout(timeout)
+        timeout = self._timeout if timeout is None else timeout
+        deadline = time.monotonic() + timeout
+        delay = 1e-6
+        while True:
+            lock_deadline = time.monotonic() + self._timeout
+            async with self._locked_async(lock_deadline):
+                self._ensure_open()
+                self._drain_notifications()
+                if self._received:
+                    received, self._received = self._received, []
+                    return received
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return []
+            await asyncio.sleep(min(delay, remaining))
+            delay = min(delay * 2, 1e-3)
 
     def _drain_notifications(self) -> None:
         # Caller holds _operation_lock.
