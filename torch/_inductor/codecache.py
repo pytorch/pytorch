@@ -3520,8 +3520,7 @@ end
                 extern_kernel_nodes_json = str(
                     wrapper_path_operator.with_suffix(".json")
                 )
-                with open(extern_kernel_nodes_json, "w") as f:
-                    f.write(serialized_extern_kernel_nodes)
+                write_atomic(extern_kernel_nodes_json, serialized_extern_kernel_nodes)
 
                 if config.aot_inductor.package:
                     generated_files.append(extern_kernel_nodes_json)
@@ -3542,15 +3541,15 @@ end
                 if not isinstance(k, str) or not isinstance(v, str):
                     raise AssertionError("Metadata must only contain strings")
 
-            with open(meta_json, "w") as f:
-                f.write(json.dumps(config.aot_inductor.metadata))
+            meta_content = json.dumps(config.aot_inductor.metadata)
+            write_atomic(meta_json, meta_content)
 
             kernel_meta_json = str(
                 kernel_path_operator.with_name(
                     f"{kernel_path_operator.stem}_metadata.json"
                 )
             )
-            shutil.copy(meta_json, kernel_meta_json)
+            write_atomic(kernel_meta_json, meta_content)
 
             if config.aot_inductor.package:
                 generated_files.append(meta_json)
@@ -3823,7 +3822,10 @@ end
                             "external_weights_path must be set when use_external_weights is True"
                         )
                     # For external weights, write weights to separate file and embed minimal placeholder
-                    with open(external_weights_path, "wb") as f_weights:
+                    with (
+                        publish_atomically(external_weights_path) as tmp_weights,
+                        open(tmp_weights, "wb") as f_weights,
+                    ):
                         f_weights.write(serialized_weights)
                     generated_files.append(external_weights_path)
             else:
@@ -3867,8 +3869,7 @@ end
                 constants_config_json = os.path.join(
                     wrapper_path_operator.parent, "custom_objs_config.json"
                 )
-                with open(constants_config_json, "w") as f:
-                    f.write(json.dumps(qual_name_to_id))
+                write_atomic(constants_config_json, json.dumps(qual_name_to_id))
                 generated_files.append(constants_config_json)
 
             cache_cls = {
@@ -4098,28 +4099,26 @@ end
 
             log.debug("aot linkage command: %s", link_cmd)
 
-            # Append cmds to the end of codegen-ed wrapper file
-            with open(wrapper_path, "a") as f:
-                f.write("\n")
-                f.write(f"// Compile cmd\n// {wrapper_compile_cmd}\n")
-                f.write(f"// Link cmd\n// {link_cmd}\n")
-                if build_abicompat:
-                    f.write(
-                        "// ABI-compatible compile cmd\n"
-                        f"// {abicompat_wrapper_compile_cmd}\n"
-                    )
-                    f.write(f"// ABI-compatible link cmd\n// {abicompat_link_cmd}\n")
-
-            with open(kernel_path, "a") as f:
-                f.write("\n")
-                f.write(f"// Compile cmd\n// {kernel_compile_cmd}\n")
-                f.write(f"// Link cmd\n// {link_cmd}\n")
-                if build_abicompat:
-                    f.write(
-                        "// ABI-compatible compile cmd\n"
-                        f"// {abicompat_kernel_compile_cmd}\n"
-                    )
-                    f.write(f"// ABI-compatible link cmd\n// {abicompat_link_cmd}\n")
+            # Record the build commands at the end of the generated sources.
+            # Write the files whole rather than appending, so they hold one copy
+            # of the commands however often this model is compiled, and readers
+            # outside the lock never see a partial file.
+            wrapper_cmds = f"\n// Compile cmd\n// {wrapper_compile_cmd}\n"
+            kernel_cmds = f"\n// Compile cmd\n// {kernel_compile_cmd}\n"
+            wrapper_cmds += f"// Link cmd\n// {link_cmd}\n"
+            kernel_cmds += f"// Link cmd\n// {link_cmd}\n"
+            if build_abicompat:
+                abi_link = f"// ABI-compatible link cmd\n// {abicompat_link_cmd}\n"
+                wrapper_cmds += (
+                    "// ABI-compatible compile cmd\n"
+                    f"// {abicompat_wrapper_compile_cmd}\n{abi_link}"
+                )
+                kernel_cmds += (
+                    "// ABI-compatible compile cmd\n"
+                    f"// {abicompat_kernel_compile_cmd}\n{abi_link}"
+                )
+            write_atomic(wrapper_path, wrapper_code + wrapper_cmds)
+            write_atomic(kernel_path, kernel_code + kernel_cmds)
 
             if config.aot_inductor.package_cpp_only:
                 linker_flags = str(
@@ -4139,7 +4138,10 @@ end
                             f"{wrapper_path_operator.stem}_serialized_weights.bin"
                         )
                     )
-                    with open(weight_file, "wb") as f_weights:
+                    with (
+                        publish_atomically(weight_file) as tmp_weights,
+                        open(tmp_weights, "wb") as f_weights,
+                    ):
                         f_weights.write(serialized_weights)
                         f_weights.write(struct.pack("q", magic_number))
 
@@ -4247,8 +4249,7 @@ end
             kernel_info_json = os.path.join(
                 wrapper_path_operator.parent, "kernel_information.json"
             )
-            with open(kernel_info_json, "w") as f:
-                f.write(json.dumps(kernel_info, indent=4))
+            write_atomic(kernel_info_json, json.dumps(kernel_info, indent=4))
             generated_files.append(kernel_info_json)
 
         if config.aot_inductor.package:

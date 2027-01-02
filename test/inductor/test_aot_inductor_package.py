@@ -1546,6 +1546,64 @@ print(json.dumps([before, loaded, sorted(os.listdir(root))]))
             with torch.no_grad():
                 self.assertEqual(compiled(x), model(x))
 
+    @skipif(lambda device, package_cpp_only: package_cpp_only, "does not load")
+    def test_concurrent_compile_keeps_published_metadata(self):
+        # A second compile of the same model rewrites the metadata JSON files the
+        # first compile packages after releasing the compile lock.
+        model = torch.nn.Linear(16, 8).to(self.device)
+        x = torch.randn(4, 16, device=self.device)
+        ep = torch.export.export(model, (x,))
+        options = {"aot_inductor.package": True}
+        files = torch._inductor.aot_compile(ep.module(), (x,), options=options)
+
+        with (
+            self.concurrent_compile(
+                lambda: torch._inductor.aot_compile(ep.module(), (x,), options=options),
+                json,
+                "dumps",
+                lambda obj, *args: isinstance(obj, dict) and "AOTI_DEVICE_KEY" in obj,
+            ),
+            WritableTempFile(suffix=".pt2") as f,
+        ):
+            path = package_aoti(f.name, files)
+            with zipfile.ZipFile(path) as z:
+                metadata = [
+                    json.loads(z.read(n))
+                    for n in z.namelist()
+                    if n.endswith("_metadata.json")
+                ]
+            self.assertTrue(metadata)
+            for m in metadata:
+                self.assertEqual(m["AOTI_DEVICE_KEY"], self.device)
+            compiled = load_package(path)
+            with torch.no_grad():
+                self.assertEqual(compiled(x), model(x))
+
+    def test_recompile_keeps_generated_sources(self):
+        # Compiling a model again must publish the same generated C++ sources,
+        # with its build commands recorded once.
+        model = torch.nn.Linear(16, 8).to(self.device)
+        x = torch.randn(4, 16, device=self.device)
+        ep = torch.export.export(model, (x,))
+        configs = {"aot_inductor.package_cpp_only": self.package_cpp_only}
+
+        def packaged_sources():
+            with WritableTempFile(suffix=".pt2") as f:
+                torch._inductor.aoti_compile_and_package(
+                    ep, package_path=f.name, inductor_configs=configs
+                )
+                with zipfile.ZipFile(f.name) as z:
+                    # Drop the archive root, which is named after the package file.
+                    return {
+                        n.split("/", 1)[1]: z.read(n)
+                        for n in z.namelist()
+                        if n.endswith(".cpp")
+                    }
+
+        first = packaged_sources()
+        self.assertTrue(first)
+        self.assertEqual(packaged_sources(), first)
+
     def test_loading_wrong_model(self):
         class Model(torch.nn.Module):
             def forward(self, x):
