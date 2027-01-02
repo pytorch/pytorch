@@ -5808,6 +5808,19 @@ class CPUReproTests(TestCase):
             # check that there is no transpose
             FileCheck().check_count("transpose_mxn", 0, exactly=True).run(code)
 
+    def test_attention_bool_value_does_not_require_grad(self):
+        # https://github.com/pytorch/pytorch/issues/208278
+        def attention(q, k, v):
+            q, k, v = (t.transpose(1, 2) for t in (q, k, v))
+            w = ((q / 0.03125) @ k.transpose(-2, -1)).float()
+            w = w.softmax(-1).half()
+            return (w @ v.to(w.dtype)).transpose(1, 2)
+
+        q = torch.ones(2, 3, 4, 8)
+        k = torch.ones_like(q)
+        v = torch.ones(2, 3, 4, 4, dtype=torch.bool)
+        self.assertEqual(torch.compile(attention)(q, k, v), attention(q, k, v))
+
     def test_attention_size_mismatch(self):
         class Attention(torch.nn.Module):
             def __init__(self, hidden_size, num_heads):
