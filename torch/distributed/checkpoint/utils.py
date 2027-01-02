@@ -432,6 +432,25 @@ def _create_file_view(file: io.IOBase, offset: int, length: int) -> io.IOBase:
     return _ReaderView(file, offset, length)
 
 
+def _normalize_generation_id(generation_id: str | int | None) -> str | None:
+    """Validate and normalize an optional checkpoint generation identifier."""
+    if generation_id is None:
+        return None
+    if isinstance(generation_id, bool):
+        raise ValueError(
+            f"generation_id must be a non-empty str or int, not bool ({generation_id!r})"
+        )
+    if isinstance(generation_id, int):
+        return str(generation_id)
+    if isinstance(generation_id, str):
+        if not generation_id:
+            raise ValueError("generation_id must not be an empty string")
+        return generation_id
+    raise TypeError(
+        f"generation_id must be a str, int, or None, got {type(generation_id).__name__}"
+    )
+
+
 def _normalize_device_info(device_type: str, device_id: int) -> str:
     """Device info normalization."""
     if device_type == "cpu":

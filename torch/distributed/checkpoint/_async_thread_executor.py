@@ -19,6 +19,7 @@ def save_wrapper(
     process_group: dist.ProcessGroup | None = None,
     no_dist: bool = False,
     use_collectives: bool = True,
+    generation_id: str | int | None = None,
 ) -> Future:
     from torch.distributed.checkpoint.state_dict_saver import save
 
@@ -35,6 +36,7 @@ def save_wrapper(
         process_group=process_group,
         no_dist=no_dist,
         use_collectives=use_collectives,
+        generation_id=generation_id,
     )
 
 
@@ -54,6 +56,7 @@ class _ThreadBasedAsyncCheckpointExecutor(_AsyncCheckpointExecutor):
         process_group: dist.ProcessGroup | None = None,
         no_dist: bool = False,
         use_collectives: bool = True,
+        generation_id: str | int | None = None,
     ) -> Future:
         f: Future = self._executor.submit(
             save_wrapper,
@@ -64,6 +67,7 @@ class _ThreadBasedAsyncCheckpointExecutor(_AsyncCheckpointExecutor):
             process_group=process_group,
             no_dist=no_dist,
             use_collectives=use_collectives,
+            generation_id=generation_id,
         )
         f.add_done_callback(lambda f: self._executor.shutdown(wait=False))
 
