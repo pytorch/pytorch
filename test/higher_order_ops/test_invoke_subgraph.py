@@ -1,5 +1,5 @@
 # Owner(s): ["module: higher order operators"]
-# flake8: noqa: E731
+# ruff: noqa: E731
 
 import contextlib
 import enum

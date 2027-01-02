@@ -1,6 +1,4 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates
-# ruff: noqa: F821
-# flake8: noqa: F821
 from collections.abc import Callable, Collection, Mapping, MutableMapping
 from typing import cast, TypeVar
 from typing_extensions import TypeIs
@@ -48,7 +46,7 @@ def traverse_state_dict(
             return True
 
         for entry in values:
-            if isinstance(entry, (Mapping, list)) and not _is_terminal(entry):
+            if isinstance(entry, (Mapping, list)) and not _is_terminal(entry):  # noqa: F821
                 return False
             if keep_traversing is not None and keep_traversing(entry):
                 return False
@@ -57,12 +55,12 @@ def traverse_state_dict(
     def _traverse_obj(path: OBJ_PATH, value: STATE_DICT_ITEM) -> None:
         if isinstance(value, Mapping):
             for k, v in value.items():
-                _traverse_obj(path + (str(k),), v)
-        elif _is_terminal(value):
+                _traverse_obj(path + (str(k),), v)  # noqa: F821
+        elif _is_terminal(value):  # noqa: F821
             visitor(path, value)
         elif isinstance(value, (list, tuple)):
             for i, v in enumerate(value):
-                _traverse_obj(path + (i,), v)
+                _traverse_obj(path + (i,), v)  # noqa: F821
 
     for key, value in state_dict.items():
         _traverse_obj((str(key),), value)
@@ -94,21 +92,21 @@ def traverse_state_dict_v_2_3(
             return True
 
         for entry in values:
-            if isinstance(entry, (Mapping, list)) and not _is_terminal(entry):
+            if isinstance(entry, (Mapping, list)) and not _is_terminal(entry):  # noqa: F821
                 return False
             if keep_traversing is not None and keep_traversing(entry):
                 return False
         return True
 
     def _traverse_obj(path: OBJ_PATH, value: STATE_DICT_ITEM) -> None:
-        if _is_terminal(value):
+        if _is_terminal(value):  # noqa: F821
             visitor(path, value)
         elif isinstance(value, Mapping):
             for k, v in value.items():
-                _traverse_obj(path + (str(k),), v)
+                _traverse_obj(path + (str(k),), v)  # noqa: F821
         elif isinstance(value, list):
             for i, v in enumerate(value):
-                _traverse_obj(path + (i,), v)
+                _traverse_obj(path + (i,), v)  # noqa: F821
 
     for key, value in state_dict.items():
         _traverse_obj((str(key),), value)
