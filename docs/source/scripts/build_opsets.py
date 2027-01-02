@@ -1,13 +1,27 @@
 import os
+import sys
 from collections import OrderedDict
 from pathlib import Path
 
 import torch
 import torch._prims as prims
-from torchgen.gen import parse_native_yaml
 
 
 ROOT = Path(__file__).absolute().parents[3]
+
+# `import torch` above already imported the torchgen that ships with the
+# installed wheel. That copy can be older than this checkout and fail to parse
+# its native_functions.yaml, so drop it from sys.modules and import torchgen
+# from the checkout instead. This script only reads operator names and schemas
+# from torchgen as strings.
+for name in [m for m in sys.modules if m == "torchgen" or m.startswith("torchgen.")]:
+    del sys.modules[name]
+sys.path.insert(0, str(ROOT))
+try:
+    from torchgen.gen import parse_native_yaml
+finally:
+    sys.path.remove(str(ROOT))
+
 NATIVE_FUNCTION_YAML_PATH = ROOT / "aten/src/ATen/native/native_functions.yaml"
 TAGS_YAML_PATH = ROOT / "aten/src/ATen/native/tags.yaml"
 
