@@ -12,6 +12,7 @@ from torch.ao.quantization.quantize_fx import (
     prepare_fx,
     prepare_qat_fx,
 )
+from torch.testing._internal.common_device_type import dtypes
 from torch.testing._internal.common_quantization import skipIfNoFBGEMM
 from torch.testing._internal.common_utils import (
     raise_on_run_directly,
@@ -65,6 +66,48 @@ def _squash_mask_calibrate_and_convert(model, sparsifier, input):
 
 def _calculate_sparsity(tensor):
     return ((tensor == 0).sum() / tensor.numel()).item()
+
+
+def _get_sparsity_model_and_sparsifier():
+    model = nn.Sequential(
+        nn.Linear(16, 16),
+        nn.ReLU(),
+        nn.Linear(16, 16),
+    )
+    sparsifier = pruning.WeightNormSparsifier(**sparse_defaults)
+    sparse_config = [
+        {"tensor_fqn": "0.weight"},
+        {
+            "tensor_fqn": "2.weight",
+            "sparsity_level": 0.7,
+            "sparse_block_shape": (1, 4),
+            "zeros_per_block": 4,
+        },
+    ]
+    return model, sparsifier, sparse_config
+
+
+# Sparsifier-only composition should run on every supported accelerator,
+# including out-of-tree PrivateUse1 backends such as Ascend NPU. The quantization
+# tests below remain backend-specific because their converted modules are only
+# available on quantization-enabled CPU backends.
+class TestSparsityComposabilityDevice(TestCase):
+    @dtypes(torch.float32)
+    def test_prepare_step_squash(self, device, dtype):
+        model, sparsifier, sparse_config = _get_sparsity_model_and_sparsifier()
+        model = model.to(device=device, dtype=dtype)
+
+        sparsifier.prepare(model, config=sparse_config)
+        self.assertTrue(hasattr(model[0], "parametrizations"))
+        self.assertTrue(hasattr(model[2], "parametrizations"))
+
+        sparsifier.step()
+        sparsifier.squash_mask()
+
+        self.assertEqual(model[0].weight.device.type, torch.device(device).type)
+        self.assertGreaterAlmostEqual(_calculate_sparsity(model[2].weight), 0.7)
+        example = torch.randn(2, 16, device=device, dtype=dtype)
+        self.assertEqual(model(example).shape, (2, 16))
 
 
 # This series of tests are to check the composability goals for sparsity and quantization. Namely
@@ -340,6 +383,7 @@ def _module_has_activation_post_process(model, fqn_of_module):
     return False
 
 
+@skipIfNoFBGEMM
 class TestFxComposability(TestCase):
     r"""This series of tests checks that various steps of the quantization and sparsity flow
     compose cleanly despite variation in sequencing.

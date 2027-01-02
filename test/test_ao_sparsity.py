@@ -30,15 +30,15 @@ from ao.sparsity.test_structured_sparsifier import (  # noqa: F401
 )
 
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
-from torch.testing._internal.common_utils import IS_ARM64, run_tests
+from torch.testing._internal.common_utils import run_tests
 
 
 # Composability
-if not IS_ARM64:
-    from ao.sparsity.test_composability import (  # noqa: F401
-        TestComposability,
-        TestFxComposability,
-    )
+from ao.sparsity.test_composability import (  # noqa: F401
+    TestComposability,
+    TestFxComposability,
+    TestSparsityComposabilityDevice,
+)
 
 # Activation Sparsifier
 from ao.sparsity.test_activation_sparsifier import (  # noqa: F401
@@ -64,6 +64,9 @@ instantiate_device_type_tests(
     TestBaseStructuredSparsifierDevice, globals(), allow_xpu=True
 )
 instantiate_device_type_tests(TestFPGMPrunerDevice, globals(), allow_xpu=True)
+instantiate_device_type_tests(
+    TestSparsityComposabilityDevice, globals(), allow_mps=True, allow_xpu=True
+)
 
 
 if __name__ == "__main__":
