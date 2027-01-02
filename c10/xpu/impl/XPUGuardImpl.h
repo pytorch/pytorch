@@ -141,6 +141,15 @@ struct XPUGuardImpl final : public c10::impl::DeviceGuardImplInterface {
     delete reinterpret_cast<sycl::event*>(event);
   }
 
+  bool supportsEventIPC(DeviceIndex device_index) const override {
+#if SYCL_COMPILER_VERSION >= 20260200 && !defined(_WIN32)
+    return c10::xpu::get_raw_device(device_index)
+        .has(sycl::aspect::ext_oneapi_ipc_event);
+#else
+    return false;
+#endif
+  }
+
   void record(
       void** event,
       const Stream& stream,

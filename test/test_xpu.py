@@ -3548,11 +3548,17 @@ class TestXpuGraphRng(TestCase):
     TEST_WITH_TSAN,
     "TSAN is not fork-safe since we're forking in a multi-threaded environment",
 )
-@unittest.skipIf(
-    torch.version.xpu is None or int(torch.version.xpu) < 20260200,
-    "XPU IPC events require SYCL compiler 2026.2 or later",
-)
 class TestXPUMultiprocessing(TestCase):
+    def _require_xpu_ipc_events(self):
+        if torch.version.xpu is None or int(torch.version.xpu) < 20260200:
+            self.skipTest("XPU IPC events require SYCL compiler 2026.2 or later")
+        try:
+            torch.xpu.Event(interprocess=True).ipc_handle()
+        except RuntimeError as error:
+            if "reusable" in str(error) or "ext_oneapi_ipc_event" in str(error):
+                self.skipTest(f"XPU IPC events are unavailable: {error}")
+            raise
+
     @staticmethod
     def _event_handle_importer_consumer(event_cls, handle, p2c, c2p):
         e1 = event_cls.from_ipc_handle(torch.xpu.current_device(), handle)
@@ -3629,6 +3635,25 @@ class TestXPUMultiprocessing(TestCase):
         queue.put((specs, tensors[2].data_ptr() - tensors[0].data_ptr()))
         event.wait(timeout=60)
 
+    @staticmethod
+    def _send_untyped_storage(queue, done):
+        tensor = torch.arange(8, device="xpu")
+        storage = tensor.untyped_storage()
+        queue.put(storage)
+        queue.put(storage)
+        queue.put(torch.empty(0, device="xpu").untyped_storage())
+        done.wait(timeout=60)
+
+    @staticmethod
+    def _hold_shared_storage(queue, ready, release, done):
+        storage = queue.get(timeout=30)
+        ready.put(os.getpid())
+        if not release.wait(timeout=30):
+            done.put((os.getpid(), "timeout"))
+            return
+        del storage
+        done.put((os.getpid(), "released"))
+
     @parametrize(
         "event_cls",
         [
@@ -3637,6 +3662,7 @@ class TestXPUMultiprocessing(TestCase):
         ],
     )
     def test_event_handle_importer(self, event_cls):
+        self._require_xpu_ipc_events()
         e0 = event_cls(enable_timing=False, interprocess=True)
         self.assertTrue(e0.query())
 
@@ -3668,6 +3694,7 @@ class TestXPUMultiprocessing(TestCase):
         ],
     )
     def test_event_handle_exporter(self, event_cls):
+        self._require_xpu_ipc_events()
         e0 = event_cls(enable_timing=False, interprocess=True)
 
         ctx = mp.get_context("spawn")
@@ -3695,6 +3722,7 @@ class TestXPUMultiprocessing(TestCase):
         ],
     )
     def test_event_multiprocess(self, event_cls):
+        self._require_xpu_ipc_events()
         event = event_cls(enable_timing=False, interprocess=True)
         self.assertTrue(event.query())
 
@@ -3718,6 +3746,7 @@ class TestXPUMultiprocessing(TestCase):
         p.join()
 
     def test_tensor_multiprocess(self):
+        self._require_xpu_ipc_events()
         ctx = mp.get_context("spawn")
         queue = ctx.Queue()
         ready = ctx.Event()
@@ -3746,6 +3775,105 @@ class TestXPUMultiprocessing(TestCase):
                 p.kill()
                 p.join()
         self.assertEqual(p.exitcode, 0)
+
+    def test_storage_ipc_event_capability_matches_metadata(self):
+        tensor = torch.arange(8, device="xpu")
+        storage = tensor.untyped_storage()
+        handle = storage._share_device_()
+        try:
+            event_sync_required = handle[7]
+            try:
+                torch.xpu.Event(interprocess=True).ipc_handle()
+            except RuntimeError:
+                self.assertFalse(event_sync_required)
+                self.assertEqual(handle[6], b"")
+            else:
+                self.assertTrue(event_sync_required)
+                self.assertNotEqual(handle[6], b"")
+        finally:
+            torch.UntypedStorage._release_ipc_counter_device(handle[4], handle[5])
+            del storage, tensor
+            torch.accelerator.ipc_collect()
+
+    def test_untyped_storage_multiprocess(self):
+        ctx = mp.get_context("spawn")
+        queue = ctx.Queue()
+        done = ctx.Event()
+        proc = ctx.Process(
+            target=TestXPUMultiprocessing._send_untyped_storage,
+            args=(queue, done),
+        )
+        proc.start()
+        storages = []
+        try:
+            storages.extend(queue.get(timeout=30) for _ in range(3))
+            first, repeated, empty = storages
+            self.assertEqual(first.device.type, "xpu")
+            self.assertEqual(first._cdata, repeated._cdata)
+            self.assertEqual(empty.device.type, "xpu")
+            self.assertEqual(empty.nbytes(), 0)
+            tensor = torch.empty(0, dtype=torch.int64, device=first.device)
+            tensor.set_(first, 0, (8,), (1,))
+            self.assertEqual(tensor, torch.arange(8, device=first.device))
+            tensor[3] = 99
+            self.assertEqual(tensor[3].item(), 99)
+            with self.assertRaisesRegex(RuntimeError, "received from another process"):
+                mp.reductions.reduce_storage(first)
+        finally:
+            storages.clear()
+            done.set()
+            proc.join(30)
+            if proc.is_alive():
+                proc.kill()
+                proc.join()
+        self.assertEqual(proc.exitcode, 0)
+
+    def test_concurrent_consumers_release_shared_storage(self):
+        ctx = mp.get_context("spawn")
+        queue = ctx.Queue()
+        ready = ctx.Queue()
+        release = ctx.Event()
+        done = ctx.Queue()
+
+        tensor = torch.arange(16, device="xpu")
+        storage = tensor.untyped_storage()
+        consumer_count = 4
+        processes = [
+            ctx.Process(
+                target=TestXPUMultiprocessing._hold_shared_storage,
+                args=(queue, ready, release, done),
+            )
+            for _ in range(consumer_count)
+        ]
+
+        try:
+            for process in processes:
+                process.start()
+                queue.put(storage)
+
+            ready_pids = [ready.get(timeout=30) for _ in range(consumer_count)]
+            self.assertEqual(len(set(ready_pids)), consumer_count)
+
+            release.set()
+            results = [done.get(timeout=30) for _ in range(consumer_count)]
+            self.assertEqual(
+                sorted(result[1] for result in results),
+                ["released"] * consumer_count,
+            )
+            for process in processes:
+                process.join(30)
+                self.assertFalse(process.is_alive())
+                self.assertEqual(process.exitcode, 0)
+        finally:
+            release.set()
+            for process in processes:
+                if process.is_alive():
+                    process.join(30)
+                    if process.is_alive():
+                        process.kill()
+                        process.join()
+            del storage, tensor
+            torch.accelerator.ipc_collect()
 
     @parametrize("expandable", [False, True])
     @parametrize("peer", [False, True])

@@ -577,8 +577,48 @@ def rebuild_storage_filename(cls, manager, handle, size, dtype=None):
     return storage._shared_decref()
 
 
-def rebuild_storage_empty(cls):
-    return cls()
+def rebuild_storage_empty(cls, device=None):
+    if device is None:
+        return cls()
+    return cls(0, device=device)
+
+
+def rebuild_storage_xpu(
+    cls,
+    device,
+    handle,
+    size_bytes,
+    offset_bytes,
+    ref_counter_handle,
+    ref_counter_offset,
+    event_handle,
+    event_sync_required,
+):
+    if os.name == "nt":
+        raise RuntimeError("XPU IPC storage sharing is not supported on Windows")
+
+    if handle is None or size_bytes == 0:
+        return cls(0, device=torch.device("xpu", device))
+
+    cache_key = (device, handle, offset_bytes)
+    storage = storage_from_cache(cls, cache_key)
+    if storage is not None:
+        cls._release_ipc_counter_device(ref_counter_handle, ref_counter_offset)
+        return storage
+
+    torch._C._accelerator_init()
+    storage = cls._new_shared_device(
+        device,
+        handle,
+        size_bytes,
+        offset_bytes,
+        ref_counter_handle,
+        ref_counter_offset,
+        event_handle,
+        event_sync_required,
+    )
+    shared_cache[cache_key] = StorageWeakRef(storage)
+    return storage
 
 
 def rebuild_typed_storage(storage, dtype):
@@ -606,6 +646,37 @@ def reduce_storage(storage):
     if device_type == "meta":
         raise RuntimeError(
             "Cannot pickle meta storage; try pickling a meta tensor instead"
+        )
+    elif device_type == "xpu":
+        if os.name == "nt":
+            raise RuntimeError("XPU IPC storage sharing is not supported on Windows")
+        if storage.size() == 0:
+            return (rebuild_storage_empty, (type(storage), storage.device))
+        (
+            device,
+            handle,
+            size_bytes,
+            offset_bytes,
+            ref_counter_handle,
+            ref_counter_offset,
+            event_handle,
+            event_sync_required,
+        ) = storage._share_device_()
+        cache_key = (device, handle, offset_bytes)
+        shared_cache[cache_key] = StorageWeakRef(storage)
+        return (
+            rebuild_storage_xpu,
+            (
+                type(storage),
+                device,
+                handle,
+                size_bytes,
+                offset_bytes,
+                ref_counter_handle,
+                ref_counter_offset,
+                event_handle,
+                event_sync_required,
+            ),
         )
     elif device_type != "cpu":
         raise RuntimeError(

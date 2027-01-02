@@ -1318,6 +1318,27 @@ class TestMultiEpochDataset(IterableDataset):
         return self.length
 
 
+class XPUIPCViewDataset(Dataset):
+    def __init__(self, device_index):
+        self.device_index = device_index
+        self.base = None
+
+    def __getitem__(self, index):
+        torch.xpu.set_device(self.device_index)
+        if index == 1:
+            return torch.empty(0, device=f"xpu:{self.device_index}")
+        if self.base is None:
+            self.base = torch.arange(8, device=f"xpu:{self.device_index}")
+        if index == 0:
+            return self.base[:4]
+        if index == 2:
+            return self.base[2:6]
+        return self.base[1:3]
+
+    def __len__(self):
+        return 4
+
+
 class CustomList(list):
     pass
 
@@ -1376,6 +1397,56 @@ class TestDataLoader(TestCase):
                 self.assertEqual(sample, self.data[idx : idx + batch_size])
                 self.assertEqual(target, self.labels[idx : idx + batch_size])
             self.assertEqual(i, math.floor((len(self.dataset) - 1) / batch_size))
+
+    def test_xpu_ipc_workers_and_sharing_strategies(self):
+        if IS_WINDOWS or not torch.xpu.is_available():
+            self.skipTest("XPU IPC DataLoader tests require Linux and an XPU")
+
+        device_index = torch.xpu.current_device()
+        probe = torch.empty(1, device=f"xpu:{device_index}")
+        try:
+            probe_metadata = probe.untyped_storage()._share_device_()
+        except RuntimeError as error:
+            self.skipTest(f"XPU storage IPC is unavailable: {error}")
+        torch.UntypedStorage._release_ipc_counter_device(
+            probe_metadata[4], probe_metadata[5]
+        )
+        del probe
+        torch.accelerator.ipc_collect()
+
+        old_strategy = torch.multiprocessing.get_sharing_strategy()
+        strategies = sorted(
+            {"file_descriptor", "file_system"}
+            & torch.multiprocessing.get_all_sharing_strategies()
+        )
+        try:
+            for strategy in strategies:
+                torch.multiprocessing.set_sharing_strategy(strategy)
+                loader = DataLoader(
+                    XPUIPCViewDataset(device_index),
+                    batch_size=None,
+                    num_workers=1,
+                    multiprocessing_context="spawn",
+                )
+                tensors = list(loader)
+                self.assertEqual(
+                    tensors[0], torch.arange(4, device=f"xpu:{device_index}")
+                )
+                self.assertEqual(tensors[1].numel(), 0)
+                self.assertEqual(
+                    tensors[2], torch.arange(2, 6, device=f"xpu:{device_index}")
+                )
+                self.assertEqual(
+                    tensors[0].untyped_storage()._cdata,
+                    tensors[2].untyped_storage()._cdata,
+                )
+                self.assertEqual(tensors[2].storage_offset(), 2)
+                tensors[0][2] = 99
+                self.assertEqual(tensors[2][0].item(), 99)
+                del tensors, loader
+                torch.accelerator.ipc_collect()
+        finally:
+            torch.multiprocessing.set_sharing_strategy(old_strategy)
 
     def _test_shuffle(self, loader):
         found_data = dict.fromkeys(range(self.data.size(0)), 0)
@@ -3126,7 +3197,6 @@ class TestDataLoaderDevice(TestCase):
         [ctx for ctx in supported_multiprocessing_contexts if ctx is not None],
     )
     @skipCUDAIf(not TEST_CUDA_IPC, "CUDA IPC not available")
-    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/3000")
     def test_nested_tensor_multiprocessing(self, device, context):
         # The 'fork' multiprocessing context doesn't work for accelerators so skip it
         if device != "cpu" and context == "fork":

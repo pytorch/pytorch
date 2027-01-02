@@ -181,6 +181,10 @@ struct C10_API DeviceGuardImplInterface {
   virtual void destroyEvent(void* /*event*/, const DeviceIndex /*device_index*/)
       const noexcept {}
 
+  virtual bool supportsEventIPC(DeviceIndex /*device_index*/) const {
+    return true;
+  }
+
   /**
    * Increments the event's version and enqueues a job with this version
    * in the stream's work queue. When the stream process that job

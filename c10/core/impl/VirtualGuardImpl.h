@@ -82,6 +82,9 @@ class VirtualGuardImpl final : public DeviceGuardImplInterface {
       const noexcept override {
     impl_->destroyEvent(event, device_index);
   }
+  bool supportsEventIPC(const DeviceIndex device_index) const override {
+    return impl_->supportsEventIPC(device_index);
+  }
 
   bool queryStream(const Stream& stream) const override {
     return impl_->queryStream(stream);
