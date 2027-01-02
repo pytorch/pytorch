@@ -181,6 +181,7 @@ def sample_inputs_sparse_csr_masked_reduction(
     """
     if op_info.supports_sparse_csr:
         op_name = op_info.name.replace("masked.", "")
+        all_false_keys = set()
         for sample_input in sample_inputs_masked_reduction(
             op_info, device, dtype, requires_grad, **kwargs
         ):
@@ -211,22 +212,50 @@ def sample_inputs_sparse_csr_masked_reduction(
                     args=sample_input.args,
                     kwargs=sample_input.kwargs,
                 )
-            yield new_sample
-            if sample_input.kwargs["dim"] == 0:
-                # Reductions of CSR tensors use different implementations for
-                # inner and/or outer dimensions. So, as a minimum of testing CSR
-                # implementations the following kwargs must be generated:
-                #   dict(dim=0, keepdim=True)
-                #   dict(dim=1, keepdim=True)
-                #   dict(dim=(0, 1), keepdim=True)
-                # Here we generate the dim=1 case from the dim=0 case.
-                sample_input_kwargs = new_sample.kwargs.copy()
-                sample_input_kwargs.update(dim=1)
-                yield SampleInput(
-                    new_sample.input.clone(),
-                    args=sample_input.args,
-                    kwargs=sample_input_kwargs,
-                )
+            new_samples = [new_sample]
+            # All-False mask: sum/prod are excluded because the C++ full reduction still
+            # builds a 0-dim values tensor when nnz == 0 (TODO: remove once #196216 lands).
+            # Empty rows: limited to amax/amin/mean, which go through
+            # _sparse_csr_segment_reduction_helper; the C++ sum/prod paths already
+            # return valid CSR for empty rows.
+            if op_name in {"amax", "amin", "mean"}:
+                empty_row_mask = mask.clone()
+                empty_row_mask[0] = False
+                extra_masks = [empty_row_mask]
+                # An all-False mask makes the result independent of the input
+                # values (e.g. the +inf/-inf/nan diagonal variants), so emit it
+                # once per input shape and dim.
+                all_false_key = (sample_input.input.shape, new_sample.kwargs["dim"])
+                if all_false_key not in all_false_keys:
+                    all_false_keys.add(all_false_key)
+                    extra_masks.append(torch.zeros_like(mask))
+                for extra_mask in extra_masks:
+                    sample_input_kwargs = new_sample.kwargs.copy()
+                    sample_input_kwargs.update(mask=extra_mask.to_sparse_csr())
+                    new_samples.append(
+                        SampleInput(
+                            new_sample.input.clone(),
+                            args=new_sample.args,
+                            kwargs=sample_input_kwargs,
+                        )
+                    )
+            for new_sample in new_samples:
+                yield new_sample
+                if sample_input.kwargs["dim"] == 0:
+                    # Reductions of CSR tensors use different implementations for
+                    # inner and/or outer dimensions. So, as a minimum of testing CSR
+                    # implementations the following kwargs must be generated:
+                    #   dict(dim=0, keepdim=True)
+                    #   dict(dim=1, keepdim=True)
+                    #   dict(dim=(0, 1), keepdim=True)
+                    # Here we generate the dim=1 case from the dim=0 case.
+                    sample_input_kwargs = new_sample.kwargs.copy()
+                    sample_input_kwargs.update(dim=1)
+                    yield SampleInput(
+                        new_sample.input.clone(),
+                        args=sample_input.args,
+                        kwargs=sample_input_kwargs,
+                    )
 
 
 def sample_inputs_masked_norm(op_info, device, dtype, requires_grad, **kwargs):
