@@ -452,10 +452,9 @@ bool isDaemonEnvVarSet();
 bool& get_perfetto_trace_enabled();
 
 // Returns a reference to the Perfetto packet compression enabled flag.
-// When true, in-process Perfetto SDK tracing sessions configure
-// `TraceConfig.compression_type = COMPRESSION_TYPE_DEFLATE`, producing
-// a smaller .pftrace at the cost of some CPU. The Perfetto UI and
-// trace_processor decompress transparently.
+// When true, packets are written in zstd-compressed batches, producing a
+// smaller .pftrace at the cost of some CPU. Reading it requires Perfetto v58
+// or newer.
 bool& get_perfetto_packet_compression_enabled();
 
 } // namespace libkineto

@@ -27,6 +27,7 @@
     "cmake.configureEnvironment": {
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
     },
+    "cmake.useCMakePresets": "never",
     "cmake.sourceDirectory": "${workspaceFolder}",
     "cmake.buildDirectory": "${workspaceFolder}/build",
     "cmake.configureArgs": [

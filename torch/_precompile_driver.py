@@ -849,11 +849,14 @@ def _build_multigraph_forward():
         # torch._precompile._opens_scope: the frames _make_dispatcher opens a scope for.
         if _frame["variants"] or (_frame["trivial"] and _frame["resume_names"]):
             opened.add(module)
-        for _name in _frame["resume_names"] if module in opened else ():
-            existing = vars(_import(module)).get(_name)
+        for _name in _frame["resume_names"]:
+            _module = _frame["resume_scopes"].get(_name, module)
+            if _module not in opened:
+                continue
+            existing = vars(_import(_module)).get(_name)
             other = getattr(existing, "__precompile_artifact__", None)
             if existing is not None and other != tag:
-                what = f"precompile: {_name!r} in module {module!r}"
+                what = f"precompile: {_name!r} in module {_module!r}"
                 raise _PrecompileError(
                     f"{what} is bound by artifact {other} and this artifact ({tag}) mints "
                     f"the same resume name: only one standalone artifact per captured "
@@ -870,15 +873,15 @@ def _build_multigraph_forward():
         else:
             dispatcher.__precompile_artifact__ = tag
         # A continuation is reached by LOAD_GLOBAL from the frame ahead of it,
-        # in the module both were compiled in: Dynamo records a continuation
-        # under its parent's module, except under config.nested_graph_breaks
-        # (default False), where an inlined frame's continuation is recorded
-        # under the inlined function's module while the root frame's bytecode
-        # does the LOAD_GLOBAL. A dead record whose module no served frame
-        # opened has no frame left to name it, so it binds nothing.
-        scope = scopes.get(_frame["python_module"])
-        if scope is not None:
-            for _name in _frame["resume_names"]:
+        # so its name is bound in that frame's module. Under
+        # config.nested_graph_breaks that is the root frame's module, also for
+        # the continuation of a frame inlined from another module. A dead
+        # record whose module no served frame opened has no frame left to name
+        # it, so it binds nothing.
+        for _name in _frame["resume_names"]:
+            _module = _frame["resume_scopes"].get(_name, _frame["python_module"])
+            scope = scopes.get(_module)
+            if scope is not None:
                 _seed(scope, _name, dispatcher)
 
     if entry is None:
