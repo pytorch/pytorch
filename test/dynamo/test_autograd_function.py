@@ -6,6 +6,8 @@ import unittest
 from dataclasses import dataclass
 from unittest import mock
 
+import numpy as np
+
 import torch
 import torch._dynamo.test_case
 import torch._dynamo.testing
@@ -2962,6 +2964,83 @@ class GraphModule(torch.nn.Module):
 """,
         )
 
+    @parametrize("backend", ("eager", "aot_eager", "inductor"))
+    @parametrize("requires_grad", [False, True])
+    def test_aliasing_output_inlined_forward(self, backend, requires_grad):
+        class Identity(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                return x
+
+        def fn(x):
+            y = Identity.apply(x)
+            return y, y.cos() if y is x else y.sin()
+
+        x = torch.ones(2, requires_grad=requires_grad)
+        # Both paths inline forward instead of tracing a backward graph.
+        with torch.set_grad_enabled(not requires_grad):
+            ref, expected = fn(x)
+            out, result = torch.compile(fn, backend=backend, fullgraph=True)(x)
+        self.assertEqual(result, expected)
+        self.assertIsNot(out, x)
+        self.assertEqual(out.requires_grad, ref.requires_grad)
+        self.assertEqual(out._base is x, ref._base is x)
+        self.assertTrue(torch._C._is_alias_of(out, x))
+
+    @parametrize("backend", ("eager", "aot_eager", "inductor"))
+    def test_aliasing_tuple_output_inlined_forward(self, backend):
+        class Mixed(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, y):
+                ctx.mark_dirty(y.add_(1))
+                return x.contiguous(), y, x + y, None
+
+        def fn(x, y):
+            out = Mixed.apply(x, y)
+            return out, out[0] is x, out[1] is y
+
+        x, y = torch.ones(2), torch.zeros(2)
+        expected = fn(x.clone(), y.clone())
+        actual = torch.compile(fn, backend=backend, fullgraph=True)(x, y)
+        self.assertEqual(actual, expected)
+        self.assertTrue(torch._C._is_alias_of(actual[0][0], x))
+        self.assertIs(actual[0][1], y)
+
+    def test_aliasing_setup_context_dirty_inlined_forward(self):
+        class Dirty(torch.autograd.Function):
+            @staticmethod
+            def forward(x):
+                x.add_(1)
+                return x
+
+            @staticmethod
+            def setup_context(ctx, inputs, output):
+                ctx.mark_dirty(inputs[0])
+
+        def fn(x):
+            out = Dirty.apply(x)
+            return out, out is x
+
+        x = torch.ones(2)
+        expected = fn(x.clone())
+        actual = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(actual, expected)
+        self.assertIs(actual[0], x)
+
+    def test_aliasing_numpy_inlined_forward(self):
+        class Mixed(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, arr):
+                return x + 1, arr
+
+        def fn(x, arr):
+            return Mixed.apply(x, arr)
+
+        x, arr = torch.ones(2), np.ones(2)
+        actual = torch.compile(fn, backend="eager", fullgraph=True)(x, arr)
+        self.assertEqual(actual, fn(x, arr))
+        self.assertIsInstance(actual[1], np.ndarray)
+
     def test_aliasing_output(self):
         class Add(torch.autograd.Function):
             @staticmethod
@@ -3582,6 +3661,79 @@ class GraphModule(torch.nn.Module):
         x.grad = None
         res.backward()
         self.assertEqual(x.grad, grad_ref)
+
+    def test_apply_setup_context_forward_defaults(self):
+        class Scale(torch.autograd.Function):
+            @staticmethod
+            def forward(x, factor=2, bias=1):
+                return x * factor + bias
+
+            @staticmethod
+            def setup_context(ctx, inputs, output):
+                _, ctx.factor, _ = inputs
+
+            @staticmethod
+            def backward(ctx, grad):
+                return grad * ctx.factor, None, None
+
+        def fn(x):
+            return Scale.apply(x), Scale.apply(x, bias=4)
+
+        x = torch.tensor([3.0], requires_grad=True)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        with torch.no_grad():
+            self.assertEqual(opt_fn(x), fn(x))
+        actual = opt_fn(x)
+        expected = fn(x)
+        self.assertEqual(actual, expected)
+        self.assertEqual(
+            torch.autograd.grad(sum(actual), x), torch.autograd.grad(sum(expected), x)
+        )
+
+    @parametrize("kind", ["classmethod", "wrapped"])
+    def test_setup_context_uses_forward_signature(self, kind):
+        import functools
+
+        def decorate(fn):
+            @functools.wraps(fn)
+            def wrapper(*args, **kwargs):
+                return fn(*args, **kwargs)
+
+            return wrapper
+
+        class Scale(torch.autograd.Function):
+            if kind == "classmethod":
+
+                @classmethod
+                def forward(cls, x, scale=2):
+                    return x * scale
+
+            else:
+
+                @staticmethod
+                @decorate
+                def forward(x, scale=2):
+                    return x * scale
+
+            @staticmethod
+            def setup_context(ctx, inputs, output):
+                _, ctx.scale = inputs
+
+        def fn(x):
+            return Scale.apply(x), Scale.apply(x, scale=3)
+
+        x = torch.tensor([3.0], requires_grad=True)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        with torch.no_grad():
+            self.assertEqual(opt_fn(x), fn(x))
+            # Changing the underlying default must invalidate the compiled graph.
+            forward = (
+                Scale.forward.__func__
+                if kind == "classmethod"
+                else Scale.forward.__wrapped__
+            )
+            forward.__defaults__ = (5,)
+            self.assertEqual(opt_fn(x), fn(x))
 
     def test_apply_kwargs_all_kwargs(self):
         class Add(torch.autograd.Function):

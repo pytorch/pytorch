@@ -18,7 +18,7 @@ from .. import graph_break_hints, trace_rules, variables
 from ..exc import raise_type_error, unimplemented
 from ..guards import _has_tangent, GuardBuilder, install_guard
 from ..source import AttrSource, GlobalStateSource
-from ..utils import no_keywords, proxy_args_kwargs
+from ..utils import extract_fake_example_value, no_keywords, proxy_args_kwargs
 from .base import GetSet, load_pending_mutation, Method, NO_SUCH_SUBOBJ, VariableTracker
 from .constant import ConstantVariable
 from .misc import (
@@ -28,6 +28,7 @@ from .misc import (
     produce_trampoline_autograd_apply,
 )
 from .object_protocol import mro_attr_source
+from .tuples import TupleVariable
 from .user_defined import UserDefinedObjectVariable
 
 
@@ -203,8 +204,30 @@ class AutogradFunctionVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
+        from torch.autograd.function import _bind_default_args
+
+        from .builder import VariableBuilder
+
         setup_context, is_setup_ctx_defined = self._guard_setup_context()
         self._check_vmap_rule()
+
+        # Use the same signature binding as eager Function.apply, including
+        # bound methods and decorators exposing the original signature.
+        if is_setup_ctx_defined:
+            source = self.fn_cls_source and AttrSource(self.fn_cls_source, "forward")
+            fn_vt = VariableTracker.build(
+                tx, self.fn_cls.forward, source=source, realize=True
+            )
+            kw_vt = variables.ConstDictVariable(
+                {ConstantVariable.create(k): v for k, v in kwargs.items()}
+            )
+            bind = VariableBuilder.create_internal_user_function(_bind_default_args)
+            bound = bind.call_function(tx, [fn_vt, TupleVariable(args), kw_vt], {})
+            positional, keywords = bound.unpack_var_sequence(tx)
+            args = positional.unpack_var_sequence(tx)
+            kwargs = cast(
+                variables.ConstDictVariable, keywords
+            ).keys_as_python_constant()
 
         if kwargs:
             resolved = self._resolve_kwargs(args, kwargs, is_setup_ctx_defined)
@@ -224,7 +247,9 @@ class AutogradFunctionVariable(VariableTracker):
             return self._call_autograd_function_apply(
                 tx, args, kwargs, setup_context, is_setup_ctx_defined
             )
-        return self._inline_forward(tx, args, kwargs, is_setup_ctx_defined)
+        return self._inline_forward(
+            tx, args, kwargs, setup_context, is_setup_ctx_defined
+        )
 
     def _guard_setup_context(self) -> tuple[Any, bool]:
         from torch.autograd.function import _SingleLevelFunction
@@ -399,6 +424,7 @@ class AutogradFunctionVariable(VariableTracker):
         tx: "InstructionTranslatorBase",
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
+        setup_context: Any,
         is_setup_ctx_defined: bool,
     ) -> VariableTracker:
         from .builder import VariableBuilder
@@ -409,14 +435,14 @@ class AutogradFunctionVariable(VariableTracker):
             source = None
 
         fn = self.fn_cls.forward
+        ctx = AutogradFunctionContextVariable.create(tx, args, kwargs)
         if not is_setup_ctx_defined:
-            ctx = AutogradFunctionContextVariable.create(tx, args, kwargs)
             args = [ctx, *args]
         if isinstance(fn, types.FunctionType):
             fn_vt = VariableTracker.build(tx, fn, source=source, realize=True)
-            return fn_vt.call_function(tx, args, kwargs)
+            result = fn_vt.call_function(tx, args, kwargs)
         elif isinstance(fn, types.MethodType):
-            return variables.UserMethodVariable(
+            result = variables.UserMethodVariable(
                 VariableBuilder.create_internal_user_function(
                     fn.__func__, source=source and AttrSource(source, "__func__")
                 ),
@@ -435,6 +461,46 @@ class AutogradFunctionVariable(VariableTracker):
                     "function or instance method."
                 ],
             )
+
+        if is_setup_ctx_defined:
+            # setup_context can mark returned inputs dirty even without a backward.
+            setup_ctx_src = self.fn_cls_source and AttrSource(
+                self.fn_cls_source, "setup_context"
+            )
+            setup_vt = VariableTracker.build(
+                tx, setup_context, source=setup_ctx_src, realize=True
+            )
+            setup_vt.call_function(tx, [ctx, TupleVariable(args), result], {})
+
+        def tensor_id(arg: VariableTracker) -> int | None:
+            # Match Dynamo's "is" comparison. In-place operations can produce a
+            # different proxy for the same tensor. NumPy trackers aren't tensors.
+            if arg.is_tensor() and issubclass(arg.python_type(), torch.Tensor):
+                return id(extract_fake_example_value(arg.as_proxy().node))
+            return None
+
+        inputs = {tensor_id(arg) for arg in args}
+        dirty = set()
+        if isinstance(ctx, AutogradFunctionContextVariable) and ctx.dirty_tensors:
+            dirty = {tensor_id(arg) for arg in ctx.dirty_tensors}
+
+        def wrap_input(output: VariableTracker) -> VariableTracker:
+            # See _process_backward_mode_ad in torch/csrc/autograd/custom_function.cpp.
+            key = tensor_id(output)
+            if key is None or key not in inputs:
+                return output
+            if isinstance(output, variables.TensorVariable) and output.requires_grad:
+                return output.call_method(tx, "detach", [], {})
+            if key in dirty:
+                return output
+            from .higher_order_ops import dynamo_enable_grad
+
+            with dynamo_enable_grad(tx, False):
+                return output.call_method(tx, "view_as", [output], {})
+
+        if isinstance(result, TupleVariable):
+            return TupleVariable([wrap_input(item) for item in result.items])
+        return wrap_input(result)
 
     def call_backward(
         self,
