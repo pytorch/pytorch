@@ -34,6 +34,7 @@ try:
         test_functions_iter,
         test_functions_math,
         test_functions_methods,
+        test_functions_operator,
         test_functions_partial,
         test_functions_sequences,
         test_functions_wrappers,
@@ -99,6 +100,7 @@ except ImportError:
     import test_functions_iter
     import test_functions_math
     import test_functions_methods
+    import test_functions_operator
     import test_functions_partial
     import test_functions_sequences
     import test_functions_wrappers
@@ -195,6 +197,7 @@ tests = [
     test_functions_methods.FunctionMethodTests,
     test_functions_dict.FunctionDictTests,
     test_functions_sequences.FunctionSequenceTests,
+    test_functions_operator.FunctionOperatorTests,
     test_global.TestGlobals,
     test_guards.GuardTests,
     test_hooks.HooksTests,
