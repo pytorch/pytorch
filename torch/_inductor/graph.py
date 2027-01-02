@@ -2685,7 +2685,10 @@ class GraphLowering(torch.fx.Interpreter):
         from .compile_fx import clone_preserve_strides
 
         cloned_gm = copy.deepcopy(self.orig_gm)
-        example_inputs = copy.deepcopy(example_inputs)
+        example_inputs = [
+            clone_preserve_strides(x) if isinstance(x, torch.Tensor) else x
+            for x in example_inputs
+        ]
         triton_nodes = []
         for node in cloned_gm.graph.nodes:
             if (
@@ -2752,7 +2755,7 @@ class GraphLowering(torch.fx.Interpreter):
 
         cloned_gm.recompile()
         runner = torch.fx.Interpreter(cloned_gm)
-        returned_outputs = runner.run(example_inputs)
+        returned_outputs = runner.run(*example_inputs, enable_io_processing=False)
         # Extract and store the grid for autotuning
         if len(grid_inputs) > 0:
             grid_outputs = returned_outputs[len(kwargs_inputs) :]
