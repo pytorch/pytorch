@@ -1788,7 +1788,17 @@ def native_group_norm_backward(
         C == cpg * group,
         lambda: f"Expect number of channels {C} to be evenly-divisible by number of groups {group}",
     )
-
+    # With empty spatial dims (HxW == 0) there is nothing to normalize
+    # over, and `1.0 / (HxW * cpg)` below would raise ZeroDivisionError.
+    # Return all-zero grads, matching eager, like native_layer_norm_backward
+    # does for empty inputs.
+    from torch.fx.experimental.symbolic_shapes import statically_known_true
+    
+    if statically_known_true(HxW == 0):
+        d_input = input.new_zeros(input.shape) if output_mask[0] else None
+        d_gamma = input.new_zeros((C,)) if output_mask[1] else None
+        d_bias = input.new_zeros((C,)) if output_mask[2] else None
+        return d_input, d_gamma, d_bias
     # Compute Internal gradients
     ds = torch.mul(grad_output, input).reshape(N, C, HxW).sum(dim=[2])
     db = grad_output.reshape(N, C, HxW).sum(dim=[2])
