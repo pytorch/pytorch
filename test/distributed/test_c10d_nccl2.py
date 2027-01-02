@@ -32,6 +32,10 @@ from torch._C._distributed_c10d import (
     ReduceScatterOptions,
     WorkResult,
 )
+from torch.distributed._hooks.collective_annotations import (
+    register_collective_annotation_hooks,
+    unregister_collective_annotation_hooks,
+)
 from torch.testing._internal.common_cuda import TEST_MULTIGPU
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_distributed import (
@@ -592,12 +596,16 @@ class ProcessGroupNCCL2Test(MultiProcContinuousTest):
     @skip_if_lt_x_gpu(2)
     def test_coalescing_window_p2p_issue_error(self) -> None:
         pg = dist.distributed_c10d._get_default_group()
+        peer = (self.rank + 1) % self.world_size
         # Non-contiguous: issuing the batch fails its contiguity check on every
-        # rank before any NCCL call.
+        # rank before any NCCL call, and must not advance P2P counters.
         send_t = torch.ones(4, 2, device=self.device).t()
         pg._start_coalescing(self.device)
         try:
-            work = dist.isend(send_t, (self.rank + 1) % self.world_size)
+            before_coalesced = pg._get_p2p_sequence_number(
+                peer, is_send=True, device=self.device
+            )
+            work = dist.isend(send_t, peer)
         except BaseException:
             pg._end_coalescing(self.device)
             raise
@@ -606,6 +614,15 @@ class ProcessGroupNCCL2Test(MultiProcContinuousTest):
         self.assertEqual(
             WorkResult(work.get_future_result().wait()), WorkResult.COMM_ERROR
         )
+        # Re-open a coalescing window so LazyBackend queries primary_'s counter.
+        pg._start_coalescing(self.device)
+        try:
+            self.assertEqual(
+                pg._get_p2p_sequence_number(peer, is_send=True, device=self.device),
+                before_coalesced,
+            )
+        finally:
+            pg._end_coalescing(self.device)
         # The group is still usable.
         t = torch.ones(4, device=self.device)
         dist.all_reduce(t)
@@ -794,6 +811,269 @@ class ProcessGroupNCCL2Test(MultiProcContinuousTest):
             RuntimeError, "No backend type associated with device type cuda"
         ):
             dist.new_group(backend="cpu:gloo", device_id=self.device)
+
+    def _exchange_p2p(
+        self, pg: dist.ProcessGroup, send_t: torch.Tensor, recv_t: torch.Tensor
+    ) -> None:
+        if self.rank == 0:
+            dist.send(send_t, dst=1, group=pg)
+            dist.recv(recv_t, src=1, group=pg)
+        else:
+            dist.recv(recv_t, src=0, group=pg)
+            dist.send(send_t, dst=0, group=pg)
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    def test_p2p_sequence_numbers_and_annotations(self) -> None:
+        torch.cuda.set_device(self.device)
+        pg = dist.new_group(ranks=[0, 1])
+        if self.rank not in (0, 1):
+            return
+        self.addCleanup(dist.destroy_process_group, pg)
+        backend = pg.get_backend(self.device)
+        peer = 1 - self.rank
+        is_lazy_pg = backend._get_backend_name().endswith("-lazy")
+
+        # Initial counter is 0, while out-of-bounds peers return None.
+        self.assertEqual(
+            pg._get_p2p_sequence_number(peer, is_send=True, device=self.device), 0
+        )
+        self.assertIsNone(
+            pg._get_p2p_sequence_number(-1, is_send=True, device=self.device)
+        )
+        self.assertIsNone(
+            pg._get_p2p_sequence_number(pg.size(), is_send=False, device=self.device)
+        )
+
+        # Out-of-bounds P2P and unsupported dtypes raise before touching counters.
+        expected_send_err = (
+            "LazyBackend: invalid peer rank"
+            if is_lazy_pg
+            else "Invalid destination rank"
+        )
+        expected_recv_err = (
+            "LazyBackend: invalid peer rank" if is_lazy_pg else "Invalid source rank"
+        )
+        with self.assertRaisesRegex(RuntimeError, expected_send_err):
+            dist.send(torch.ones(2, device=self.device), group_dst=-1, group=pg)
+        with self.assertRaisesRegex(RuntimeError, expected_recv_err):
+            dist.recv(torch.empty(2, device=self.device), group_src=pg.size(), group=pg)
+        with self.assertRaisesRegex(RuntimeError, "Unsupported"):
+            dist.send(
+                torch.ones(2, dtype=torch.int16, device=self.device),
+                group_dst=peer,
+                group=pg,
+            )
+        self.assertEqual(
+            pg._get_p2p_sequence_number(peer, is_send=True, device=self.device), 0
+        )
+        self.assertEqual(
+            pg._get_p2p_sequence_number(peer, is_send=False, device=self.device), 0
+        )
+
+        annotator, push, pop = object(), mock.Mock(), mock.Mock()
+        send_t = torch.full((4,), float(self.rank + 1), device=self.device)
+        recv_t = torch.empty(4, device=self.device)
+        with mock.patch(
+            "torch.distributed._hooks.collective_annotations._pgs_to_annotate",
+            return_value=[pg],
+        ):
+            register_collective_annotation_hooks(annotator, push, pop)
+            try:
+                # Forward send 0 -> 1 and reverse send 1 -> 0 use independent counters.
+                for _ in range(2):
+                    self._exchange_p2p(pg, send_t, recv_t)
+            finally:
+                unregister_collective_annotation_hooks(annotator)
+
+        torch.cuda.synchronize(self.device)
+        self.assertEqual(recv_t, torch.full_like(recv_t, float(peer + 1)))
+        self.assertEqual(
+            [c.args[0]["Seq"] for c in push.call_args_list],
+            [1, 1, 2, 2],
+        )
+        self.assertEqual(
+            pg._get_p2p_sequence_number(peer, is_send=True, device=self.device), 2
+        )
+        self.assertEqual(
+            pg._get_p2p_sequence_number(peer, is_send=False, device=self.device), 2
+        )
+
+        # Coalesced P2P advances both send and recv counters on the primary comm.
+        before_send = pg._get_p2p_sequence_number(
+            peer, is_send=True, device=self.device
+        )
+        before_recv = pg._get_p2p_sequence_number(
+            peer, is_send=False, device=self.device
+        )
+        works = dist.batch_isend_irecv(
+            [
+                dist.P2POp(dist.isend, send_t, peer, group=pg),
+                dist.P2POp(dist.irecv, recv_t, peer, group=pg),
+            ]
+        )
+        for work in works:
+            work.wait()
+        torch.cuda.synchronize(self.device)
+        self.assertEqual(
+            pg._get_p2p_sequence_number(peer, is_send=True, device=self.device),
+            before_send if is_lazy_pg else before_send + 1,
+        )
+        self.assertEqual(
+            pg._get_p2p_sequence_number(peer, is_send=False, device=self.device),
+            before_recv if is_lazy_pg else before_recv + 1,
+        )
+
+        # Standalone isend/irecv stamp P2P sequence and is_p2p onto WorkNCCL so
+        # both the op and its wait share the same Comms Id, and self-P2P keeps
+        # send/recv counters separate.
+        before_standalone = pg._get_p2p_sequence_number(
+            peer, is_send=(self.rank == 0), device=self.device
+        )
+        with torch.profiler.profile(
+            activities=[
+                torch.profiler.ProfilerActivity.CPU,
+                torch.profiler.ProfilerActivity.CUDA,
+            ],
+            record_shapes=True,
+        ) as prof:
+            # Delay the NCCL stream via current-stream dependency so the work is
+            # still in progress when w.wait() runs and emits its "wait" guard.
+            torch.cuda._sleep(int(200 * get_cycles_per_ms()))
+            w = (
+                pg.send([send_t], peer, 0)
+                if self.rank == 0
+                else pg.recv([recv_t], peer, 0)
+            )
+            self.assertEqual(w._get_sequence_number(), before_standalone + 1)
+            w.wait()
+            torch.cuda.synchronize(self.device)
+
+        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:
+            trace_path = f.name
+        try:
+            prof.export_chrome_trace(trace_path)
+            with open(trace_path) as f:
+                trace = json.load(f)
+        finally:
+            os.unlink(trace_path)
+        op_name = "send" if self.rank == 0 else "recv"
+        p2p_comms = {
+            ev["args"]["Collective name"]: (ev["args"]["Seq"], ev["args"]["Comms Id"])
+            for ev in trace.get("traceEvents", [])
+            if ev.get("name") == "record_param_comms"
+            and ev.get("args", {}).get("Collective name") in (op_name, "wait")
+            and "Comms Id" in ev.get("args", {})
+        }
+        self.assertIn(op_name, p2p_comms)
+        self.assertIn("wait", p2p_comms)
+        self.assertEqual(p2p_comms[op_name][0], before_standalone + 1)
+        self.assertEqual(p2p_comms["wait"], p2p_comms[op_name])
+
+        self_recv_t = torch.empty_like(send_t)
+        self_works = dist.batch_isend_irecv(
+            [
+                dist.P2POp(dist.isend, send_t, self.rank, group=pg),
+                dist.P2POp(dist.irecv, self_recv_t, self.rank, group=pg),
+            ]
+        )
+        for sw in self_works:
+            sw.wait()
+        torch.cuda.synchronize(self.device)
+        self.assertEqual(self_recv_t, send_t)
+        if not is_lazy_pg:
+            self.assertEqual(
+                pg._get_p2p_sequence_number(
+                    self.rank, is_send=True, device=self.device
+                ),
+                1,
+            )
+            self.assertEqual(
+                pg._get_p2p_sequence_number(
+                    self.rank, is_send=False, device=self.device
+                ),
+                1,
+            )
+        else:
+            # Outside coalescing, LazyBackend returns nullopt for self-P2P, and
+            # switches to primary's coalesced counters while coalescing is active.
+            self.assertIsNone(
+                pg._get_p2p_sequence_number(self.rank, is_send=True, device=self.device)
+            )
+            self.assertIsNone(
+                pg._get_p2p_sequence_number(
+                    self.rank, is_send=False, device=self.device
+                )
+            )
+            pg._start_coalescing(self.device)
+            try:
+                self.assertEqual(
+                    pg._get_p2p_sequence_number(peer, is_send=True, device=self.device),
+                    1,
+                )
+                self.assertEqual(
+                    pg._get_p2p_sequence_number(
+                        peer, is_send=False, device=self.device
+                    ),
+                    1,
+                )
+                self.assertEqual(
+                    pg._get_p2p_sequence_number(
+                        self.rank, is_send=True, device=self.device
+                    ),
+                    1,
+                )
+                self.assertEqual(
+                    pg._get_p2p_sequence_number(
+                        self.rank, is_send=False, device=self.device
+                    ),
+                    1,
+                )
+            finally:
+                pg._end_coalescing(self.device)
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    def test_cuda_graph_p2p_sequence_numbers(self) -> None:
+        torch.cuda.set_device(self.device)
+        pg = dist.new_group(ranks=[0, 1])
+        if self.rank not in (0, 1):
+            return
+        self.addCleanup(dist.destroy_process_group, pg)
+        peer = 1 - self.rank
+        # Warm up comm/pair-channel before graph capture.
+        warmup_send = torch.zeros(4, device=self.device)
+        warmup_recv = torch.empty(4, device=self.device)
+        self._exchange_p2p(pg, warmup_send, warmup_recv)
+        torch.cuda.synchronize(self.device)
+
+        send_buf = torch.full((4,), 1.0, device=self.device)
+        recv_buf = torch.zeros(4, device=self.device)
+        graph = torch.cuda.CUDAGraph()
+        try:
+            with torch.cuda.graph(graph):
+                self._exchange_p2p(pg, send_buf, recv_buf)
+
+            self.assertEqual(
+                pg._get_p2p_sequence_number(peer, is_send=True, device=self.device), 2
+            )
+            self.assertEqual(
+                pg._get_p2p_sequence_number(peer, is_send=False, device=self.device),
+                2,
+            )
+            send_buf.fill_(float(self.rank + 5))
+            graph.replay()
+            torch.cuda.synchronize(self.device)
+            self.assertEqual(recv_buf, torch.full_like(recv_buf, float(peer + 5)))
+            self.assertEqual(
+                pg._get_p2p_sequence_number(peer, is_send=True, device=self.device), 2
+            )
+            self.assertEqual(
+                pg._get_p2p_sequence_number(peer, is_send=False, device=self.device),
+                2,
+            )
+        finally:
+            graph.reset()
 
 
 @instantiate_parametrized_tests
@@ -2841,6 +3121,15 @@ class ProcessGroupNCCLLazyTest(ProcessGroupNCCL2Test):
         recv_t = torch.empty((4,), device=self.device)
         nxt = (self.rank + 1) % self.world_size
         prev = (self.rank - 1) % self.world_size
+        world_pg = dist.group.WORLD
+        send_seq_before = world_pg._get_p2p_sequence_number(
+            nxt, is_send=True, device=self.device
+        )
+        recv_seq_before = world_pg._get_p2p_sequence_number(
+            prev, is_send=False, device=self.device
+        )
+        # Querying an unallocated pair must not eagerly create a pair channel.
+        self.assertEqual(backend._num_active_channels(), before_collective)
         if self.rank % 2 == 0:
             dist.send(send_t, nxt)
             dist.recv(recv_t, prev)
@@ -2849,6 +3138,14 @@ class ProcessGroupNCCLLazyTest(ProcessGroupNCCL2Test):
             dist.send(send_t, nxt)
         torch.cuda.synchronize()
         self.assertEqual(recv_t, torch.full((4,), float(prev), device=self.device))
+        self.assertEqual(
+            world_pg._get_p2p_sequence_number(nxt, is_send=True, device=self.device),
+            send_seq_before + 1,
+        )
+        self.assertEqual(
+            world_pg._get_p2p_sequence_number(prev, is_send=False, device=self.device),
+            recv_seq_before + 1,
+        )
 
         expected = 1 if nxt == prev else 2
         self.assertGreaterEqual(backend._num_active_channels(), expected)

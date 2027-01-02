@@ -123,6 +123,9 @@ class TORCH_API ProcessGroupWrapper : public Backend {
   // may indicate that there is some sort of collective desynchronization.
   uint64_t getSequenceNumberForGroup() override; // just call underlying
 
+  std::optional<uint64_t> getP2PSequenceNumber(int peer, bool isSend)
+      const override;
+
   c10::intrusive_ptr<Work> send(
       std::vector<at::Tensor>& tensors,
       int dstRank,

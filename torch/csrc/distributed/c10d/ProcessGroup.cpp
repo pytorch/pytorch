@@ -99,37 +99,60 @@ bool isP2POp(OpType opType, bool batchP2P /*= false*/) {
       opType == OpType::RECVANYSOURCE;
 }
 
+c10::intrusive_ptr<Backend> ProcessGroup::tryGetBackend(
+    std::optional<c10::DeviceType> deviceType) const {
+  if (!deviceType.has_value()) {
+    if (backendType_ == BackendType::UNDEFINED) {
+      return nullptr;
+    }
+    auto it = backendTypeToBackend_.find(backendType_);
+    return it != backendTypeToBackend_.end() ? it->second : nullptr;
+  }
+  if (auto it = deviceTypeToBackend_.find(*deviceType);
+      it != deviceTypeToBackend_.end()) {
+    return it->second;
+  }
+  auto bt = deviceTypeToBackendType_.find(*deviceType);
+  if (bt == deviceTypeToBackendType_.end()) {
+    return nullptr;
+  }
+  auto bit = backendTypeToBackend_.find(bt->second);
+  return bit != backendTypeToBackend_.end() ? bit->second : nullptr;
+}
+
 c10::intrusive_ptr<Backend> ProcessGroup::getBackend(
     c10::DeviceType deviceType) {
-  // If there is a backend associated with this device type then return it
+  // Fast path: single read-only lookup when already cached.
   if (auto it = deviceTypeToBackend_.find(deviceType);
       it != deviceTypeToBackend_.end()) {
     return it->second;
   }
 
-  // Get the backend type associated with the device
-  ProcessGroup::BackendType backendType{ProcessGroup::BackendType::UNDEFINED};
-  try {
-    backendType = deviceTypeToBackendType_.at(deviceType);
-  } catch (const std::out_of_range&) {
-    TORCH_CHECK(
-        false, "No backend type associated with device type ", deviceType);
-  }
-
-  // Check if the backend has already been initialized
-  if (auto it = backendTypeToBackend_.find(backendType);
-      it != backendTypeToBackend_.end()) {
-    auto backend = it->second;
+  if (auto backend = tryGetBackend(deviceType)) {
     deviceTypeToBackend_[deviceType] = backend;
     return backend;
   }
 
+  auto bt = deviceTypeToBackendType_.find(deviceType);
+  TORCH_CHECK(
+      bt != deviceTypeToBackendType_.end(),
+      "No backend type associated with device type ",
+      deviceType);
+
   TORCH_CHECK(
       false,
       "Could not retrieve or create the backend ",
-      backendType,
+      bt->second,
       " for device type ",
       deviceType);
+}
+
+std::optional<uint64_t> ProcessGroup::getP2PSequenceNumber(
+    int peer,
+    bool isSend,
+    std::optional<c10::DeviceType> deviceType) const {
+  auto backend = tryGetBackend(deviceType);
+  return backend ? backend->getP2PSequenceNumber(peer, isSend) : std::nullopt;
 }
 
 ProcessGroup::ProcessGroup(

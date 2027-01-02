@@ -26,11 +26,16 @@ struct TracingGuardInfo {
 
 class TracingGuard {
  public:
-  // `sequence_number` is the issuing process group's own collective counter
-  // (ProcessGroupNCCL::sequence_number_, the value the work handle also
-  // carries). Profilers pair collectives across ranks by (process group,
-  // sequence number), so it has to be per-PG: a process-wide counter makes a
-  // rank's numbering depend on how it interleaved its other groups' work.
+  // `sequence_number` is the issuing process group's per-PG collective counter
+  // (`ProcessGroupNCCL::sequence_number_`) when `is_p2p=false`, or its
+  // per-(peer, isSend) P2P counter when `is_p2p=true` (both matching the value
+  // and `is_p2p` flag carried on the Work handle). Profilers pair collectives
+  // across ranks by (process group, sequence number); for P2P ops, per-pair
+  // counters stay symmetric across peers, so consumers pair them by combining
+  // (process group, emitting rank, peer in `Rank`, direction, `Seq`) — note
+  // that `Comms Id` hashes only (pg name, seq, isP2P, rank start/stride, world
+  // size) and is not unique across peers or directions, and `wait` events do
+  // not record a peer.
   TracingGuard(
       std::string_view comm_name,
       int comm_size,
@@ -46,8 +51,17 @@ class TracingGuard {
       std::string_view collective_name,
       int collective_rank,
       uint64_t sequence_number,
+      bool is_p2p);
+
+  TracingGuard(
+      std::string_view comm_name,
+      int comm_size,
+      std::string_view collective_name,
+      int collective_rank,
+      uint64_t sequence_number,
       const at::Tensor& input_tensor,
-      const at::Tensor& output_tensor);
+      const at::Tensor& output_tensor,
+      bool is_p2p = false);
 
   TracingGuard(
       const TracingGuardInfo& info,
@@ -71,7 +85,8 @@ class TracingGuard {
       int collective_rank,
       uint64_t sequence_number,
       const std::vector<at::Tensor>& input_tensor_list,
-      const std::vector<at::Tensor>& output_tensor_list);
+      const std::vector<at::Tensor>& output_tensor_list,
+      bool is_p2p);
 
   std::shared_ptr<torch::ParamCommsDebugInfo> getDebugInfo(
       std::string_view comm_name,
