@@ -4434,6 +4434,7 @@ class _TestCustomPartitionerFn(CustomPartitionerFn):
         return self._uuid
 
 
+@instantiate_parametrized_tests
 class TestFxGraphCacheHashing(TestCase):
     def test_hash_aten_c_shim_ops(self):
         from torch._inductor.codegen.common import get_device_op_overrides
@@ -4567,6 +4568,26 @@ class TestFxGraphCacheHashing(TestCase):
                 self.assertEqual(key_1, key_2)
         finally:
             torch.set_num_threads(orig_num_threads)
+
+    @parametrize("freezing", (True, False))
+    def test_onednn_fp16_accumulation_in_cache_key_only_when_freezing(self, freezing):
+        def fn(x):
+            return x + 1
+
+        gm = torch.fx.symbolic_trace(fn)
+        x = torch.ones(4)
+        matmul = torch.backends.mkldnn.matmul
+        orig = matmul.allow_fp16_accumulation
+        try:
+            with config.patch(freezing=freezing):
+                matmul.allow_fp16_accumulation = False
+                key_off = self._fx_graph_cache_key(gm, [x])
+                matmul.allow_fp16_accumulation = True
+                key_on = self._fx_graph_cache_key(gm, [x])
+        finally:
+            matmul.allow_fp16_accumulation = orig
+        # Only freezing packs fp16 linear weights for the setting.
+        self.assertEqual(key_off != key_on, freezing)
 
     def test_cpu_thread_count_affects_cache_key_for_no_input_cpu_factory(self):
         gm = self._no_input_factory_graph()

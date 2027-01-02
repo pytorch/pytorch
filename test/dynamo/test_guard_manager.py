@@ -3,6 +3,7 @@ import abc
 import functools
 import gc
 import inspect
+import json
 import os
 import sys
 import sysconfig
@@ -450,6 +451,63 @@ user_stack=None)
         with torch.no_grad():
             self.assertIs(guards.check(), False)
             self.assertEqual(guards.reason(), "grad_mode ")
+
+    def test_global_state_reason_onednn_fp16_accumulation(self):
+        old = torch._C._get_onednn_allow_fp16_accumulation()
+        guard = GlobalStateGuard()
+        torch._C._set_onednn_allow_fp16_accumulation(not old)
+        try:
+            self.assertIs(guard.check(), False)
+            self.assertEqual(guard.reason(), "allow_fp16_accumulation_onednn ")
+        finally:
+            torch._C._set_onednn_allow_fp16_accumulation(old)
+
+    def test_global_state_onednn_fp16_accumulation_round_trip(self):
+        old = torch._C._get_onednn_allow_fp16_accumulation()
+        try:
+            torch._C._set_onednn_allow_fp16_accumulation(True)
+            state = GlobalStateGuard().__getstate__()
+            torch._C._set_onednn_allow_fp16_accumulation(False)
+            guard = GlobalStateGuard()
+            guard.__setstate__(state)
+            self.assertIs(guard.check(), False)
+            torch._C._set_onednn_allow_fp16_accumulation(True)
+            self.assertIs(guard.check(), True)
+        finally:
+            torch._C._set_onednn_allow_fp16_accumulation(old)
+
+    def test_global_state_onednn_fp16_accumulation_absent_means_off(self):
+        old = torch._C._get_onednn_allow_fp16_accumulation()
+        state = json.loads(GlobalStateGuard().__getstate__())
+        # States serialized before the field existed were taken with the setting off.
+        del state["allow_fp16_accumulation_onednn"]
+        guard = GlobalStateGuard()
+        guard.__setstate__(json.dumps(state))
+        try:
+            torch._C._set_onednn_allow_fp16_accumulation(False)
+            self.assertIs(guard.check(), True)
+            torch._C._set_onednn_allow_fp16_accumulation(True)
+            self.assertIs(guard.check(), False)
+        finally:
+            torch._C._set_onednn_allow_fp16_accumulation(old)
+
+    def test_onednn_fp16_accumulation_change_recompiles(self):
+        def fn(x):
+            return x + 1
+
+        old = torch._C._get_onednn_allow_fp16_accumulation()
+        counter = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=counter)
+        x = torch.ones(1)
+        try:
+            opt_fn(x)
+            opt_fn(x)
+            self.assertEqual(counter.frame_count, 1)
+            torch._C._set_onednn_allow_fp16_accumulation(not old)
+            opt_fn(x)
+            self.assertEqual(counter.frame_count, 2)
+        finally:
+            torch._C._set_onednn_allow_fp16_accumulation(old)
 
     def test_global_state_reason_autocast_cache(self):
         # Test that autocast_cache_enabled is reported specifically

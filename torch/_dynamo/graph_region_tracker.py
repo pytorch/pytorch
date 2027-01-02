@@ -57,6 +57,7 @@ GlobalStateKey = tuple[
     str,
     bool,
     bool,
+    bool,
 ]
 
 log = logging.getLogger(__name__)
@@ -168,6 +169,7 @@ def get_global_state_key() -> GlobalStateKey:
         torch._C._get_fp32_precision_getter("cuda", "matmul"),
         torch.is_deterministic_algorithms_warn_only_enabled(),
         torch._C._autograd._saved_tensors_hooks_is_enabled(),  # type: ignore[attr-defined]
+        torch._C._get_onednn_allow_fp16_accumulation(),
     )
 
 

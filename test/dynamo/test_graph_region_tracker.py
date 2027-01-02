@@ -272,6 +272,17 @@ class GraphRegionTrackerTests(TestCase):
         torch.backends.cuda.matmul.fp32_precision = "bfx9"
         self.assertNotEqual(get_global_state_key(), ieee_key)
 
+    def test_onednn_fp16_accumulation_global_state_key(self):
+        matmul = torch.backends.mkldnn.matmul
+        orig = matmul.allow_fp16_accumulation
+        try:
+            matmul.allow_fp16_accumulation = False
+            off_key = get_global_state_key()
+            matmul.allow_fp16_accumulation = True
+            self.assertNotEqual(get_global_state_key(), off_key)
+        finally:
+            matmul.allow_fp16_accumulation = orig
+
     def test_mutation_tracking_simple(self):
         def fn(x, y, z):
             x0 = torch.sin(x)

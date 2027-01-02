@@ -590,6 +590,39 @@ MkldnnMemory::desc inner_product_forward_expected_weights_desc(
   return pd.weights_desc();
 }
 
+MkldnnMemory inner_product_forward_repack_weights(
+    const MkldnnMemory& weights,
+    const Attr& attr) {
+  const auto weights_dims = weights.get_dims();
+  const auto dtype = weights.get_data_type();
+  auto x_dims = weights_dims;
+  // 128 is default batch size for inner product
+  x_dims[0] = 128;
+  const dnnl::memory::dims y_dims = {x_dims[0], weights_dims[0]};
+  const auto any = dnnl::memory::format_tag::any;
+  // No exception if this CPU has no implementation for dtype: leave the weights alone.
+  dnnl::inner_product_forward::primitive_desc pd(
+      Engine::cpu_engine(),
+      dnnl::prop_kind::forward_inference,
+      MkldnnMemory::desc(x_dims, dtype, any),
+      MkldnnMemory::desc(weights_dims, dtype, any),
+      MkldnnMemory::desc(y_dims, dtype, any),
+      attr,
+      /*allow_empty=*/true);
+  if (!pd) {
+    return weights;
+  }
+  const MkldnnMemory::desc expected(pd.weights_desc());
+  const MkldnnMemory::desc given = weights.get_desc();
+  if (given == expected || (!given.is_opaque() && !expected.is_opaque())) {
+    return weights;
+  }
+  MkldnnMemory repacked;
+  repacked.init(expected);
+  repacked.feed_from(weights.to_public(nullptr, dtype));
+  return repacked;
+}
+
 void inner_product_backward_data(
     const MkldnnMemory& diff_dst,
     const MkldnnMemory& weights,
