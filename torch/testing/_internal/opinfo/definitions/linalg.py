@@ -1041,9 +1041,8 @@ def sample_inputs_linalg_eigh(op_info, device, dtype, requires_grad=False, **kwa
             requires_grad=requires_grad,
         )
         # The blocked kernels take over once A and Q no longer fit in
-        # threadgroup memory: complex64 eigh from 45, float32 eigh (and
-        # eigvalsh under grad, which also computes Q) and complex64 eigvalsh
-        # from 64, everything at 97
+        # threadgroup memory: these sizes cover both paths for both dtypes,
+        # with and without eigenvectors
         cases = product([(), (3,)], [45, 64, 97])
         for (batch, n), uplo in product(cases, ["L", "U"]):
             sample = SampleInput(make_arg(*batch, n, n), kwargs={"UPLO": uplo})
