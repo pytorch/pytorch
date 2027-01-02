@@ -11,6 +11,7 @@ import torch.autograd.forward_ad as fwAD
 import torch.backends.cudnn as cudnn
 import torch.nn as nn
 import torch.nn.functional as F
+from torch._prims_common import suggest_memory_format
 from torch.testing import make_tensor
 from torch.testing._internal.common_cuda import ROCM_VERSION, tf32_on_and_off
 from torch.testing._internal.common_device_type import (
@@ -4460,7 +4461,7 @@ class TestConvolutionNNCPU(NNTestCase):
                 2, 3
             )
             w_contig = w_cl.clone(memory_format=torch.contiguous_format)
-            self.assertEqual(w_contig.suggest_memory_format(), torch.contiguous_format)
+            self.assertEqual(suggest_memory_format(w_contig), torch.contiguous_format)
             gi_nc_ref, gw_nc_ref, _ = torch.ops.aten._slow_conv2d_backward(
                 grad_out,
                 x_noncontig.contiguous(),
