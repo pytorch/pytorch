@@ -41,10 +41,9 @@ from .codegen import aggregate_runtime_wrapper_sources
 from .runtime_wrappers import (
     AOTDispatchAutograd,
     AOTDispatchAutogradCompileSpec,
-    AOTDispatchSubclassWrapper,
+    apply_fw_post_compile_wrappers,
     CachedAutogradLazyBackwardCompileInfo,
     CompilerWrapper,
-    FunctionalizedRngRuntimeWrapper,
     post_compile,
     RuntimeWrapper,
     SerializableCompiledFunction,
@@ -529,26 +528,18 @@ class GenericAOTAutogradResult(Generic[TForward, TBackward]):
     ) -> Callable[..., Any]:
         from torch._dynamo.utils import CompileEventLogger
 
-        compiled_fw_func = AOTDispatchSubclassWrapper(
-            trace_joint=needs_autograd,
-            fw_only=None,
-            maybe_subclass_meta=self.maybe_subclass_meta,
-            num_fw_outs_saved_for_bw=self.num_fw_outs_saved_for_bw,
-        ).post_compile(
-            compiled_fw_func, aot_config, runtime_metadata=self.runtime_metadata
-        )
-
         req_subclass_dispatch = self.maybe_subclass_meta is not None
         CompileEventLogger.try_add_pt2_compile(
             "backend_compile", requires_subclass_dispatch=req_subclass_dispatch
         )
 
-        # In autograd case, functionalizedRngWrapper should not modify outs
-        return_new_outs = not needs_autograd
-        compiled_fw_func = FunctionalizedRngRuntimeWrapper(
-            return_new_outs=return_new_outs
-        ).post_compile(
-            compiled_fw_func, aot_config, runtime_metadata=self.runtime_metadata
+        compiled_fw_func = apply_fw_post_compile_wrappers(
+            compiled_fw_func,
+            aot_config,
+            fw_metadata=self.runtime_metadata,
+            maybe_subclass_meta=self.maybe_subclass_meta,
+            is_inference=not needs_autograd,
+            num_fw_outs_saved_for_bw=self.num_fw_outs_saved_for_bw,
         )
         # pyrefly: ignore [missing-attribute]
         compiled_fw_func._boxed_call = True
@@ -593,7 +584,6 @@ class GenericAOTAutogradResult(Generic[TForward, TBackward]):
                 compiled_fw_func, aot_config, runtime_metadata=self.runtime_metadata
             )
 
-        # Add serialization function back onto object
         compiled_function, _ = post_compile(
             self.dispatch_wrappers,
             compiled_function,
@@ -623,16 +613,22 @@ class GenericAOTAutogradResult(Generic[TForward, TBackward]):
         that AOTAutograd returned the first time it was run. It does this by running the various
         post compile steps that AOTAutograd runs on its compiled artifact after running the fw/bw compilers.
 
-        In the inference path, this consists of the Subclass, FunctionalizedRngRuntime, and RuntimeWrappers.
-        In the autograd path, this consists of AOTAutogradDispatch.post_compile.
-
-        The steps here should match exactly the steps that are run in aot_dispatch_base and aot_dispatch_autograd.
+        Both inference and autograd paths share ``apply_fw_post_compile_wrappers``
+        (EffectTokens, Subclass, FunctionalizedRngRuntime) with
+        ``_aot_stage2b_compile_forward_or_inference``, followed by
+        ``RuntimeWrapper`` (inference) or ``AOTDispatchAutograd.post_compile``
+        (autograd) and ``post_compile(dispatch_wrappers, ...)`` matching
+        ``_aot_stage2c_make_inference_function`` and
+        ``_aot_stage2c_make_autograd_function``.
 
         Notably absent from the cached path are:
         - DebugAssertWrapper
         - FakifiedOutWrapper
-
-        Which we'll handle separately later on, if necessary.
+        - SerializableCompiledFunction (live inference wraps the inner forward
+          callable, live autograd wraps AOTDispatchAutograd.post_compile inside
+          DebugAssertWrapper and dispatch_wrappers, and cache callers such as
+          AOTAutogradCache.try_load / deserialize_bundled_cache_entry apply it
+          outermost after wrap_post_compile as needed)
         """
         from torch._dynamo.utils import dynamo_timed
 

@@ -4339,7 +4339,97 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
 
 @functorch_config.patch({"bundled_autograd_cache": True})
 class AOTAutogradCacheBundledTests(AOTAutogradCacheTests):
-    pass
+    @functorch_config.patch(
+        {
+            "enable_autograd_cache": True,
+            "force_autograd_cache": True,
+            "unlift_effect_tokens": False,
+        }
+    )
+    def test_effect_tokens_unlift_false_cache_hit(self):
+        from torch._higher_order_ops.effects import _EffectType
+
+        with torch.library._scoped_library("aot_cache_eff_test", "FRAGMENT") as lib:
+            lib.define("effectful_inc(Tensor x) -> Tensor")
+
+            def _effectful_inc(x: torch.Tensor) -> torch.Tensor:
+                return x + 1
+
+            lib.impl("effectful_inc", _effectful_inc, "CompositeExplicitAutograd")
+            lib.impl("effectful_inc", lambda x: torch.empty_like(x), "Meta")
+            # Deliberately effectful backward (not the mathematical derivative of x + 1):
+            # applies the effectful op to grad_out so backward also threads effect
+            # tokens and produces known grad = (2 + 1) = 3 for (inc(x) * 2).sum().
+            torch.library.register_autograd(
+                "aot_cache_eff_test::effectful_inc",
+                lambda ctx, grad: torch.ops.aot_cache_eff_test.effectful_inc(grad),
+                lib=lib,
+            )
+            torch.library._register_effectful_op(
+                "aot_cache_eff_test::effectful_inc", _EffectType.ORDERED, lib=lib
+            )
+
+            captured_tokens: list[int] = []
+            orig_compile_fw = torch._functorch._aot_autograd.graph_compile._aot_stage2b_compile_forward_or_inference
+
+            def spy_compile_fw(
+                fw_module,
+                adjusted_flat_args,
+                maybe_subclass_meta,
+                fw_metadata,
+                *args,
+                **kwargs,
+            ):
+                captured_tokens.append(len(fw_metadata.tokens))
+                return orig_compile_fw(
+                    fw_module,
+                    adjusted_flat_args,
+                    maybe_subclass_meta,
+                    fw_metadata,
+                    *args,
+                    **kwargs,
+                )
+
+            with (
+                fresh_cache(),
+                patch.object(
+                    torch._functorch._aot_autograd.graph_compile,
+                    "_aot_stage2b_compile_forward_or_inference",
+                    side_effect=spy_compile_fw,
+                ),
+            ):
+                fn_eff = torch.compile(
+                    lambda x: torch.ops.aot_cache_eff_test.effectful_inc(x) * 2,
+                    backend="aot_eager",
+                )
+                inp = torch.randn(4)
+                out1 = fn_eff(inp)
+                self._clear_dynamo_and_codecache()
+                out2 = fn_eff(inp)
+                self.assertEqual(out1, (inp + 1) * 2)
+                self.assertEqual(out2, out1)
+                self.assertEqual(len(captured_tokens), 1)
+                self.assertGreater(captured_tokens[0], 0)
+                self.assertEqual(counters["aot_autograd"]["autograd_cache_saved"], 1)
+                self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+                self.assertEqual(counters["aot_autograd"]["autograd_cache_bypass"], 0)
+
+                # Training (forward + backward effect tokens)
+                counters.clear()
+                captured_tokens.clear()
+                x1 = torch.randn(4, requires_grad=True)
+                fn_eff(x1).sum().backward()
+                self._clear_dynamo_and_codecache()
+                x2 = x1.detach().clone().requires_grad_(True)
+                fn_eff(x2).sum().backward()
+                expected_grad = torch.full_like(x1, 3.0)
+                self.assertEqual(x1.grad, expected_grad)
+                self.assertEqual(x2.grad, expected_grad)
+                self.assertEqual(len(captured_tokens), 1)
+                self.assertGreater(captured_tokens[0], 0)
+                self.assertEqual(counters["aot_autograd"]["autograd_cache_saved"], 1)
+                self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+                self.assertEqual(counters["aot_autograd"]["autograd_cache_bypass"], 0)
 
 
 @inductor_config.patch("fx_graph_cache", True)

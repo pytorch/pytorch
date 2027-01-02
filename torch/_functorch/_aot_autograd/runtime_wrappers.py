@@ -2865,6 +2865,53 @@ def post_compile(
     return compiled_fn, runtime_metadata
 
 
+def apply_fw_post_compile_wrappers(
+    compiled_fw_func: Callable[..., Any],
+    aot_config: AOTConfig,
+    *,
+    fw_metadata: ViewAndMutationMeta,
+    maybe_subclass_meta: SubclassMeta | None,
+    is_inference: bool,
+    num_fw_outs_saved_for_bw: int | None = None,
+) -> Callable[..., Any]:
+    """Apply the inner forward/inference post-compile wrapper stack shared by live
+    compilation and AOTAutogradCache loads: ``EffectTokensWrapper``,
+    ``AOTDispatchSubclassWrapper``, and ``FunctionalizedRngRuntimeWrapper``.
+
+    ``num_fw_outs_saved_for_bw`` must be provided when ``is_inference=False``.
+    """
+    if not is_inference and num_fw_outs_saved_for_bw is None:
+        raise ValueError(
+            "num_fw_outs_saved_for_bw must be provided when is_inference=False"
+        )
+    # Zero-cost no-op when len(fw_metadata.tokens) == 0; also handles cached
+    # graphs saved with lifted effect tokens (unlift_effect_tokens=False).
+    compiled_fw_func = EffectTokensWrapper().post_compile(
+        compiled_fw_func,
+        aot_config,
+        runtime_metadata=fw_metadata,
+    )
+    # Only post_compile is invoked here (trace_joint is pre_compile-only).
+    compiled_fw_func = AOTDispatchSubclassWrapper(
+        fw_only=None,
+        trace_joint=not is_inference,
+        maybe_subclass_meta=maybe_subclass_meta,
+        num_fw_outs_saved_for_bw=num_fw_outs_saved_for_bw,
+    ).post_compile(
+        compiled_fw_func,
+        aot_config,
+        runtime_metadata=fw_metadata,
+    )
+    compiled_fw_func = FunctionalizedRngRuntimeWrapper(
+        return_new_outs=is_inference
+    ).post_compile(
+        compiled_fw_func,
+        aot_config,
+        runtime_metadata=fw_metadata,
+    )
+    return compiled_fw_func
+
+
 def make_runtime_safe(
     fw_metadata: ViewAndMutationMeta,
     maybe_subclass_meta: SubclassMeta | None,
