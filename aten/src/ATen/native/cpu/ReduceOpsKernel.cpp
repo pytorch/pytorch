@@ -108,8 +108,27 @@ void cumsum_outer_dim(const Tensor& result, const Tensor& self, int64_t dim) {
       const int64_t col = (task % blocks) * block;
       const int64_t len = std::min(block, inner - col);
       const int64_t offset = task / blocks * n * inner + col;
-      std::fill_n(acc.begin(), len, acc_t(0));
-      for (const auto i : c10::irange(n)) {
+      // Seed the sums with row 0 rather than 0: +0.0 + -0.0 == +0.0 would drop
+      // the sign of a leading -0.0. impl_func_cum_ops handles empty inputs, so n >= 1.
+      const scalar_t* src0 = in + offset;
+      scalar_t* dst0 = out + offset;
+      int64_t k = 0;
+      if constexpr (is_reduced_floating_point_v<scalar_t>) {
+        using bVec = Vectorized<scalar_t>;
+        using fVec = Vectorized<float>;
+        for (; k + bVec::size() <= len; k += bVec::size()) {
+          auto [x0, x1] = convert_to_float<scalar_t>(bVec::loadu(src0 + k));
+          x0.store(acc.data() + k);
+          x1.store(acc.data() + k + fVec::size());
+          convert_from_float<scalar_t>(x0, x1).store(dst0 + k);
+        }
+      }
+      for (; k < len; ++k) {
+        // NOLINTNEXTLINE(bugprone-signed-char-misuse)
+        acc[k] = (acc_t)src0[k];
+        dst0[k] = (scalar_t)acc[k];
+      }
+      for (const auto i : c10::irange(1, n)) {
         const scalar_t* src = in + offset + i * inner;
         scalar_t* dst = out + offset + i * inner;
         int64_t j = 0;
@@ -152,9 +171,12 @@ void cumsum_cpu_kernel(const Tensor& result, const Tensor& self, int64_t dim) {
     cpu_cum_base_kernel<scalar_t>(result, self, wrap_dim, [&] (
       scalar_t* result_data, auto result_dim_stride,
       const scalar_t* self_data, auto self_dim_stride, scalar_t init_val) {
+        // Seed with the first element rather than 0: +0.0 + -0.0 == +0.0
+        // would drop the sign of a leading -0.0. Inputs are non-empty here.
         // NOLINTNEXTLINE(bugprone-signed-char-misuse)
-        auto cum_number = (at::acc_type<scalar_t, false>)init_val;
-        for (const auto i : c10::irange(self_dim_size)) {
+        auto cum_number = (at::acc_type<scalar_t, false>)self_data[0];
+        result_data[0] = (scalar_t)cum_number;
+        for (const auto i : c10::irange(1, self_dim_size)) {
           cum_number += self_data[i * self_dim_stride];
           result_data[i * result_dim_stride] = (scalar_t)cum_number;
         }
