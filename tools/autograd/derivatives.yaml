@@ -1804,6 +1804,9 @@
 - name: one_hot(Tensor self, int num_classes=-1) -> Tensor
   self: non_differentiable
 
+- name: one_hot.dtype(Tensor self, int num_classes, *, ScalarType dtype) -> Tensor
+  self: non_differentiable
+
 - name: flip(Tensor self, int[] dims) -> Tensor
   self: grad.flip(dims)
   result: auto_linear

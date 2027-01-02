@@ -6076,27 +6076,29 @@ one_hot = _add_docstr(
     torch._C._nn.one_hot,
     r"""
 one_hot(tensor, num_classes=-1) -> LongTensor
+one_hot(tensor, num_classes, *, dtype) -> Tensor
 
 Takes LongTensor with index values of shape ``(*)`` and returns a tensor
-of shape ``(*, num_classes)`` that have zeros everywhere except where the
-index of last dimension matches the corresponding value of the input tensor,
-in which case it will be 1.
+of shape ``(*, num_classes)`` that has zeros everywhere except where the
+index of the last dimension matches the corresponding input value, in
+which case it will be 1.
 
-See also `One-hot on Wikipedia`_ .
+See also `One-hot on Wikipedia`_.
 
 .. _One-hot on Wikipedia:
     https://en.wikipedia.org/wiki/One-hot
 
-Arguments:
+Args:
     tensor (LongTensor): class values of any shape.
-    num_classes (int, optional):  Total number of classes. If set to -1, the number
-        of classes will be inferred as one greater than the largest class
-        value in the input tensor. Default: -1
+    num_classes (int, optional): Total number of classes. If set to -1, the
+        number of classes will be inferred as one greater than the largest
+        class value in the input tensor. Default: -1
+    dtype (:class:`torch.dtype`, optional): the desired output data type.
+        When specified, ``num_classes`` must also be specified.
 
 Returns:
-    LongTensor that has one more dimension with 1 values at the
-    index of last dimension indicated by the input, and 0 everywhere
-    else.
+    Tensor that has one more dimension with 1 values at the index of the
+    last dimension indicated by the input, and 0 everywhere else.
 
 Examples:
     >>> F.one_hot(torch.arange(0, 5) % 3)
@@ -6111,13 +6113,13 @@ Examples:
             [0, 0, 1, 0, 0],
             [1, 0, 0, 0, 0],
             [0, 1, 0, 0, 0]])
-    >>> F.one_hot(torch.arange(0, 6).view(3,2) % 3)
-    tensor([[[1, 0, 0],
-             [0, 1, 0]],
-            [[0, 0, 1],
-             [1, 0, 0]],
-            [[0, 1, 0],
-             [0, 0, 1]]])
+    >>> F.one_hot(torch.arange(0, 6).view(3, 2) % 3, 3, dtype=torch.bool)
+    tensor([[[ True, False, False],
+             [False,  True, False]],
+            [[False, False,  True],
+             [ True, False, False]],
+            [[False,  True, False],
+             [False, False,  True]]])
 """,
 )
 

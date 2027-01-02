@@ -16,7 +16,7 @@
 
 namespace at::native {
 
-Tensor one_hot(const Tensor &self, int64_t num_classes) {
+static Tensor one_hot_impl(const Tensor &self, int64_t num_classes, ScalarType dtype) {
     TORCH_CHECK(self.dtype() == kLong, "one_hot is only applicable to index tensor of type LongTensor.");
 
     // using meta bit test to catch Fake Tensor as well until __torch_function__
@@ -31,7 +31,7 @@ Tensor one_hot(const Tensor &self, int64_t num_classes) {
           // of the `index` Tensor.
           at::DTensorAllowImplicitReplication guard;
           at::Tensor index = at::arange(num_classes, self.options());
-          return at::eq(self.unsqueeze(-1), index).to(kLong);
+          return at::eq(self.unsqueeze(-1), index).to(dtype);
         }
     }
 
@@ -44,7 +44,7 @@ Tensor one_hot(const Tensor &self, int64_t num_classes) {
             TORCH_CHECK(false, "Can not infer total number of classes from empty tensor.");
         } else {
             shape.emplace_back(num_classes);
-            return at::empty_symint(shape, self.options());
+            return at::empty_symint(shape, self.options().dtype(dtype));
         }
     }
 
@@ -67,9 +67,17 @@ Tensor one_hot(const Tensor &self, int64_t num_classes) {
     }
 
     shape.emplace_back(num_classes);
-    Tensor ret = at::zeros_symint(shape, self.options());
+    Tensor ret = at::zeros_symint(shape, self.options().dtype(dtype));
     ret.scatter_(-1, self.unsqueeze(-1), 1);
     return ret;
+}
+
+Tensor one_hot(const Tensor &self, int64_t num_classes) {
+    return one_hot_impl(self, num_classes, kLong);
+}
+
+Tensor one_hot(const Tensor &self, int64_t num_classes, ScalarType dtype) {
+    return one_hot_impl(self, num_classes, dtype);
 }
 
 } // namespace at::native
