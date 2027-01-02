@@ -611,6 +611,94 @@ class TestScanTraced(TestCase):
         self.assertEqual(out, exp)
         self.assertEqual(compile_out, exp)
 
+    def test_direct_scan_op_compile_error(self):
+        import functools
+
+        from torch._dynamo.exc import UncapturedHigherOrderOpError
+
+        def sum_step(carry, element):
+            (total,) = carry
+            return (total + element,), None
+
+        def other_step(carry, element):
+            return carry, element
+
+        x = torch.arange(1, 5, dtype=torch.float32)
+
+        def call_partial_raw_xs(inp):
+            return torch.ops.higher_order.scan(
+                functools.partial(sum_step),
+                (torch.zeros((), dtype=inp.dtype, device=inp.device),),
+                inp,
+                (),
+            )
+
+        def call_partial_tuple_xs(inp):
+            return torch.ops.higher_order.scan(
+                functools.partial(sum_step),
+                (torch.zeros((), dtype=inp.dtype, device=inp.device),),
+                (inp,),
+                (),
+            )
+
+        def call_plain_fn(inp):
+            return torch.ops.higher_order.scan(
+                sum_step,
+                (torch.zeros((), dtype=inp.dtype, device=inp.device),),
+                (inp,),
+                (),
+            )
+
+        def call_partial_with_combine_fn_kwarg(inp):
+            return torch.ops.higher_order.scan(
+                functools.partial(sum_step, combine_fn=other_step),
+                (torch.zeros((), dtype=inp.dtype, device=inp.device),),
+                (inp,),
+                (),
+            )
+
+        def call_wrong_arity(inp):
+            return torch.ops.higher_order.scan(
+                functools.partial(sum_step),
+                (torch.zeros((), dtype=inp.dtype, device=inp.device),),
+                (inp,),
+            )
+
+        for fn in (
+            call_partial_raw_xs,
+            call_partial_tuple_xs,
+            call_plain_fn,
+            call_partial_with_combine_fn_kwarg,
+            call_wrong_arity,
+        ):
+            torch._dynamo.reset()
+            compiled = torch.compile(fn, backend="eager")
+            with self.assertRaisesRegex(
+                UncapturedHigherOrderOpError, r"torch\._higher_order_ops\.scan"
+            ):
+                compiled(x)
+
+    def test_frontend_scan_accepts_partial_combine_fn(self):
+        import functools
+
+        def sum_step(carry, element):
+            (total,) = carry
+            new_total = total + element
+            return (new_total,), new_total.clone()
+
+        def run_scan(inp):
+            return scan(
+                functools.partial(sum_step),
+                (torch.zeros((), dtype=inp.dtype, device=inp.device),),
+                inp,
+            )
+
+        x = torch.arange(1, 5, dtype=torch.float32)
+        with torch._dynamo.config.patch(capture_scalar_outputs=True):
+            eager_out = run_scan(x)
+            compiled_out = torch.compile(run_scan, backend="eager")(x)
+        self.assertEqual(compiled_out, eager_out)
+
 
 instantiate_parametrized_tests(TestScanTraced)
 

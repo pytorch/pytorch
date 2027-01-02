@@ -759,14 +759,38 @@ class ScanHigherOrderVariable(TorchHigherOrderOperatorVariable):
         ) -> tuple[VariableTracker, VariableTracker, VariableTracker, VariableTracker]:
             return combine_fn, init, xs, additional_inputs
 
-        combine_fn, init, xs, additional_inputs = arg_extractor(*args, **kwargs)
-        init_vars = unpack_iterable(tx, init)
-        xs_vars = unpack_iterable(tx, xs)
-        additional_inputs_vars = unpack_iterable(tx, additional_inputs)
+        try:
+            combine_fn, init, xs, additional_inputs = arg_extractor(*args, **kwargs)
+        except TypeError as e:
+            unimplemented(
+                gb_type="torch.scan: direct call to torch.ops.higher_order.scan",
+                context=f"args={args}, kwargs={kwargs}",
+                explanation=(
+                    "Direct call to torch.ops.higher_order.scan failed to bind "
+                    f"arguments ({e}). Do not call torch.ops.higher_order.scan "
+                    "directly; use the user-facing torch._higher_order_ops.scan "
+                    "API instead."
+                ),
+                hints=[
+                    *graph_break_hints.USER_ERROR,
+                ],
+            )
 
         combine_fn_is_normalized = self._check_args(
-            tx, combine_fn, init, xs, additional_inputs, init_vars
+            tx, combine_fn, init, xs, additional_inputs
         )
+        init_vars = unpack_iterable(tx, init)
+        if len(init_vars) == 0:
+            unimplemented(
+                gb_type="torch.scan: no init leaves",
+                context="",
+                explanation="Expected init leaves.",
+                hints=[
+                    *graph_break_hints.DYNAMO_BUG,
+                ],
+            )
+        xs_vars = unpack_iterable(tx, xs)
+        additional_inputs_vars = unpack_iterable(tx, additional_inputs)
         _check_all_tensorvariable(init_vars)
         _check_all_tensorvariable(xs_vars)
         _check_all_tensorvariable(additional_inputs_vars)
@@ -887,10 +911,15 @@ class ScanHigherOrderVariable(TorchHigherOrderOperatorVariable):
             unimplemented(
                 gb_type="torch.scan: improper combine_fn",
                 context=str(combine_fn_var),
-                explanation="Expected combine_fn to be wrapped as functools.partial in scan user-facing api "
-                f"or a graph module if we're re-exporting but got {combine_fn_var.python_type()}.",
+                explanation=(
+                    "Expected combine_fn to be wrapped as functools.partial by the "
+                    "torch._higher_order_ops.scan user-facing API or a graph module "
+                    f"if we're re-exporting, but got {combine_fn_var.python_type()}. "
+                    "Do not call torch.ops.higher_order.scan directly; use "
+                    "torch._higher_order_ops.scan instead."
+                ),
                 hints=[
-                    *graph_break_hints.DIFFICULT,
+                    *graph_break_hints.USER_ERROR,
                 ],
             )
         return isinstance(
@@ -908,7 +937,6 @@ class ScanHigherOrderVariable(TorchHigherOrderOperatorVariable):
         init: VariableTracker,
         xs: VariableTracker,
         additional_inputs: VariableTracker,
-        init_vars: list[VariableTracker],
     ) -> bool:
         """Check the inputs and return whether combine_fn is a graph module."""
         # combine_fn input check
@@ -920,11 +948,39 @@ class ScanHigherOrderVariable(TorchHigherOrderOperatorVariable):
                     f"Expected combine_gm to be a GraphModule, got {combine_fn}, {combine_gm}"
                 )
         else:
-            # combine_fn input check
+            from torch._higher_order_ops.scan import wrap_combine_fn_flat
+
+            required_keywords = (
+                "combine_fn",
+                "spec_init",
+                "spec_xs",
+                "num_init_leaves",
+                "num_inp_leaves",
+            )
+            combine_fn_func = getattr(combine_fn, "func", None)
+            combine_fn_keywords = getattr(combine_fn, "keywords", {})
+            if getattr(
+                combine_fn_func, "fn", None
+            ) is not wrap_combine_fn_flat or not all(
+                key in combine_fn_keywords for key in required_keywords
+            ):
+                unimplemented(
+                    gb_type="torch.scan: improper combine_fn",
+                    context=str(combine_fn),
+                    explanation=(
+                        "Expected combine_fn to be wrapped by the "
+                        "torch._higher_order_ops.scan frontend (or a GraphModule "
+                        "when re-exporting). Do not call torch.ops.higher_order.scan "
+                        "directly; use torch._higher_order_ops.scan instead."
+                    ),
+                    hints=[
+                        *graph_break_hints.USER_ERROR,
+                    ],
+                )
             # We need to get the pure combine_fn from the functools.partial
             _check_supported_callable_arg(
                 tx,
-                combine_fn.keywords["combine_fn"],  # type: ignore[attr-defined]
+                combine_fn_keywords["combine_fn"],
                 "combine_fn",
             )
         # xs input check
@@ -932,9 +988,13 @@ class ScanHigherOrderVariable(TorchHigherOrderOperatorVariable):
             unimplemented(
                 gb_type="torch.scan: improper xs",
                 context=str(xs),
-                explanation=f"Expected xs to be a list/tuple but got {xs.python_type()}",
+                explanation=(
+                    f"Expected xs to be a list/tuple but got {xs.python_type()}. "
+                    "Do not call torch.ops.higher_order.scan directly; use "
+                    "torch._higher_order_ops.scan instead."
+                ),
                 hints=[
-                    *graph_break_hints.DYNAMO_BUG,
+                    *graph_break_hints.USER_ERROR,
                 ],
             )
         # init input check
@@ -942,19 +1002,14 @@ class ScanHigherOrderVariable(TorchHigherOrderOperatorVariable):
             unimplemented(
                 gb_type="torch.scan: improper init",
                 context=str(init),
-                explanation=f"Expected init to be a list/tuple with at least one element but got {init.python_type()}",
+                explanation=(
+                    "Expected init to be a list/tuple with at least one element "
+                    f"but got {init.python_type()}. Do not call "
+                    "torch.ops.higher_order.scan directly; use "
+                    "torch._higher_order_ops.scan instead."
+                ),
                 hints=[
-                    *graph_break_hints.DYNAMO_BUG,
-                ],
-            )
-
-        if len(init_vars) == 0:
-            unimplemented(
-                gb_type="torch.scan: no init leaves",
-                context="",
-                explanation="Expected init leaves.",
-                hints=[
-                    *graph_break_hints.DYNAMO_BUG,
+                    *graph_break_hints.USER_ERROR,
                 ],
             )
 
