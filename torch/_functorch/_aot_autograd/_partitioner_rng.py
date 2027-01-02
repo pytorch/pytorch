@@ -191,7 +191,7 @@ def functionalize_rng_ops(
     # Step 3 - Modify the bwd pass such that
     #   1) Add the input nodes for the stashed rng states at the end of the
     #   version-counter-checked saved tensors segment (before no_vc, opaque,
-    #   tangents, seed/offset, and BackwardState placeholders)
+    #   trailing symint, tangent, seed/offset, BackwardState, and Generator placeholders)
     #   2) Replace rand with run_with_save_rng_state wrappers
     #   3) Use the stashed states as inputs to these ops
 
@@ -259,14 +259,7 @@ def functionalize_rng_ops(
     run_and_save_rng = torch._prims.rng_prims.run_and_save_rng_state
     run_with_rng_state = torch._prims.rng_prims.run_with_rng_state
 
-    bw_placeholders = list(bw_module.graph.find_nodes(op="placeholder"))
-    bw_insert_before_node = _find_saved_tensors_vc_bw_insert_before(bw_placeholders)
-    if bw_insert_before_node is None:
-        bw_insert_before_node = (
-            bw_placeholders[-1].next
-            if bw_placeholders
-            else next(iter(bw_module.graph.nodes))
-        )
+    bw_insert_before_node = _find_saved_tensors_vc_bw_insert_before(bw_module.graph)
 
     fw_rng_state_outputs: list[fx.Node] = []
 

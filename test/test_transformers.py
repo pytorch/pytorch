@@ -4676,6 +4676,32 @@ class TestSDPAAccelerator(NNTestCase):
                 shared_storage_dqdkdv=True,
             )
 
+    @skipIfXpu(msg="NotImplementedError 'aten::_efficient_attention_backward'")
+    @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Memory efficient attention is not supported on this system")
+    def test_mem_efficient_backward_meta_strides_match_device(self, device):
+        # [B, M, H, K] views of [B, H, M, K] tensors, so the inputs are not contiguous.
+        def make(heads):
+            return torch.randn(
+                2, heads, 16, 32, device=device, dtype=torch.float16
+            ).transpose(1, 2)
+
+        attention_forward = torch.ops.aten._efficient_attention_forward.default
+        attention_backward = torch.ops.aten._efficient_attention_backward.default
+        for kv_heads, shared_storage in ((4, False), (4, True), (2, False)):
+            with self.subTest(kv_heads=kv_heads, shared_storage=shared_storage):
+                query, key, value = make(4), make(kv_heads), make(kv_heads)
+                output, logsumexp, seed, offset, max_q, max_k = attention_forward(
+                    query, key, value, None, None, None, None, None, 0.0, 0, True
+                )
+                args = (torch.randn_like(output), query, key, value, None, output, None, None)
+                args += (max_q, max_k, logsumexp, 0.0, seed, offset, 0, False)
+                grads = attention_backward(*args, shared_storage_dqdkdv=shared_storage)
+                meta_args = [a.to("meta") if isinstance(a, torch.Tensor) else a for a in args]
+                meta_grads = attention_backward(*meta_args, shared_storage_dqdkdv=shared_storage)
+                for grad, meta_grad in zip(grads[:3], meta_grads[:3]):
+                    self.assertEqual(meta_grad.shape, grad.shape)
+                    self.assertEqual(meta_grad.stride(), grad.stride())
+
     @skipIfXpu(msg="NotImplementedError 'aten::_efficient_attention_forward'")
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Memory efficient attention is not supported on this system")
     def test_mem_efficient_attention_zero_heads(self, device):
