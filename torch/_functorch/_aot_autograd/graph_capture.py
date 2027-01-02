@@ -406,20 +406,34 @@ def aot_dispatch_base_graph(
         fw_module.graph.eliminate_dead_code()
 
     # See Note [Side-Effectful Tokens in AOTAutograd]
+    # When trace_autograd_ops=True traces fw/bw invoke_subgraph pairs into an
+    # inference graph, defer unlift_tokens until after
+    # run_joint_graph_passes_on_hops in aot_stage2_inference so fw/bw HOPs are
+    # paired and partitioned before tokens are unlifted. Keep unlifting here
+    # for export paths (which do not run aot_stage2_inference).
     num_tokens = len(fw_metadata.tokens)
     if num_tokens != 0 and config.unlift_effect_tokens:
-        unlift_tokens(
-            fw_module,
-            fw_metadata,
-            aot_config,
-            inner_meta=_get_inner_meta(maybe_subclass_meta, fw_metadata),
+        from torch._higher_order_ops import invoke_subgraph
+
+        has_bw_invoke_subgraph = not aot_config.is_export and any(
+            isinstance(node.args[1], str) and node.args[1].startswith("bw")
+            for node in fw_module.graph.find_nodes(
+                op="call_function", target=invoke_subgraph
+            )
         )
-        saved_updated_flat_args_subclasses_desugared = (
-            saved_updated_flat_args_subclasses_desugared[num_tokens:]
-        )
-        saved_updated_flat_args_subclasses_desugared_descs = (
-            saved_updated_flat_args_subclasses_desugared_descs[num_tokens:]
-        )
+        if not has_bw_invoke_subgraph:
+            unlift_tokens(
+                fw_module,
+                fw_metadata,
+                aot_config,
+                inner_meta=_get_inner_meta(maybe_subclass_meta, fw_metadata),
+            )
+            saved_updated_flat_args_subclasses_desugared = (
+                saved_updated_flat_args_subclasses_desugared[num_tokens:]
+            )
+            saved_updated_flat_args_subclasses_desugared_descs = (
+                saved_updated_flat_args_subclasses_desugared_descs[num_tokens:]
+            )
 
     if aot_config.enable_log:
         aot_graphs_log.info(

@@ -34,19 +34,19 @@ from triton.experimental.gluon.language.nvidia.blackwell import (
     fence_async_shared,
 )
 
+{% if ENABLE_PROTON_PROFILING %}
 import triton.profiler.language as pl
+{% endif %}
 
 
 @gluon.jit
 def _proton_enter_scope(name: gl.constexpr):
-    if {{ ENABLE_PROTON_PROFILING }}:
-        pl.enter_scope(name)
+    {{ "pl.enter_scope(name)" if ENABLE_PROTON_PROFILING else "pass" }}
 
 
 @gluon.jit
 def _proton_exit_scope(name: gl.constexpr):
-    if {{ ENABLE_PROTON_PROFILING }}:
-        pl.exit_scope(name)
+    {{ "pl.exit_scope(name)" if ENABLE_PROTON_PROFILING else "pass" }}
 
 
 # Ragged TMA (triton/tools/ragged_tma.py): one descriptor covers rows split into

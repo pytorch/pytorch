@@ -10,7 +10,7 @@ from ...ir import FixedLayout, ShapeAsConstantBuffer, TensorBox
 from ...lowering import empty_strided
 from ...select_algorithm import realize_inputs
 from ...utils import expr_fits_within_32bit
-from .common import infer_dense_strides, maybe_realize
+from .common import freeze_irnodes, infer_dense_strides, maybe_realize
 
 
 BLOCK_M = 32
@@ -86,6 +86,8 @@ def lower_mps(
             full_kv_indices,
         ]
     )
+    freeze_irnodes((query, key, value))
+    freeze_irnodes((kv_num_blocks, kv_indices, full_kv_num_blocks, full_kv_indices))
 
     B, Hq, seq_len_q, qk_head_dim = query.get_size()
     Bkv, Hkv, seq_len_kv, v_head_dim = value.get_size()
@@ -140,6 +142,7 @@ def lower_mps(
                 metas.append(("scalar",))
                 scalars.append(cap)
                 continue
+            freeze_irnodes(cap)
             metas.append(
                 (
                     "tensor",

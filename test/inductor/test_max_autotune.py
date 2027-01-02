@@ -4447,6 +4447,43 @@ class TestMaxAutotune(TestCase):
     @config.patch(
         {
             "max_autotune": True,
+            "max_autotune_gemm_backends": "TRITON",
+            # Only the generated code is checked, so don't run the 2-CTA choice.
+            "test_configs.autotune_choice_desc_regex": "^(?!.*num_ctas)",
+        }
+    )
+    @unittest.skipIf(config.triton.native_matmul, "only test on template-based matmul")
+    def test_triton_template_generated_code_cache_num_ctas(self):
+        from torch._inductor.heuristics.registry import get_registered_heuristic_class
+
+        template = torch._inductor.kernel.mm.mm_template
+        base_class = get_registered_heuristic_class(template.uid, GPU_TYPE, "mm")
+
+        class NumCtasHeuristic(base_class):
+            def _get_template_configs_impl(self, kernel_inputs, op_name):
+                configs = super()._get_template_configs_impl(kernel_inputs, op_name)
+                template_config = next(iter(configs))
+                yield template_config
+                yield {**template_config, "num_ctas": 2}
+
+        a = torch.rand(10, 22, device=GPU_TYPE)
+        b = torch.rand(22, 30, device=GPU_TYPE)
+        with override_template_heuristics(
+            device_type=GPU_TYPE,
+            template_op_pairs=[(template.uid, "mm")],
+            override_heuristic_class=NumCtasHeuristic,
+        ):
+            out = torch.compile(torch.mm, dynamic=False)(a, b)
+        self.assertEqual(out, a @ b, atol=0.05, rtol=0.05)
+
+        entries = template._generated_code_cache._cache.values()
+        num_ctas = [re.findall(r"num_ctas=\d+", entry.code) for entry in entries]
+        self.assertEqual(num_ctas, [[], ["num_ctas=2"]])
+
+    @fresh_cache()
+    @config.patch(
+        {
+            "max_autotune": True,
             "test_configs.max_mm_configs": 4,
             "max_autotune_gemm_backends": "TRITON",
             # Isolate from batch_linear_lhs (on by default on XPU): the two

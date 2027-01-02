@@ -765,6 +765,8 @@ class TestPrecompile(TestCase):
         alias.start()
         for frame in frames:
             frame["python_module"] = module
+            # A resume name bound in the root frame's module moves with it.
+            frame["resume_scopes"] = dict.fromkeys(frame["resume_scopes"], module)
         ns = {
             "__name__": "precompile_test_artifact",
             **namespace,

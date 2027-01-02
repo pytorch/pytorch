@@ -84,7 +84,42 @@ class FakeTensorProp(torch.fx.Interpreter):
                 getattr(self.module, n.args[0].target), mode=self._mode
             ).propagate(*example_inputs)
 
-        result = super().run_node(n)
+        if (
+            n.op == "call_function"
+            and n.target is torch.ops.higher_order.with_effects
+            and len(n.args) >= 4
+            and n.args[1] is torch.ops.higher_order.invoke_subgraph
+            and n.args[3] not in self.seen_subgraphs
+        ):
+            if not isinstance(n.args[3], str):
+                raise AssertionError(f"Expected str, got {type(n.args[3])}")
+            if not (
+                isinstance(n.args[2], torch.fx.Node)
+                and n.args[2].op == "get_attr"
+                and isinstance(n.args[2].target, str)
+            ):
+                raise AssertionError(
+                    "Expected n.args[2] to be a get_attr Node with str target"
+                )
+            self.seen_subgraphs.add(n.args[3])
+            operands = n.args[4:]
+            example_inputs = []
+            for operand in operands:
+                if not (isinstance(operand, torch.fx.Node) and "val" in operand.meta):
+                    raise AssertionError("Expected Node with 'val' in meta")
+                example_inputs.append(operand.meta["val"])
+            sub_result = FakeTensorProp(
+                getattr(self.module, n.args[2].target), mode=self._mode
+            ).propagate(*example_inputs)
+            with self._mode:
+                new_token = torch.tensor([])
+            result = (
+                (new_token, *sub_result)
+                if isinstance(sub_result, tuple)
+                else (new_token, sub_result)
+            )
+        else:
+            result = super().run_node(n)
         rebind_unbacked(self._mode.shape_env, n, result)
 
         def extract_val(obj: Any) -> Any:
