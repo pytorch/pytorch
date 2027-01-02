@@ -1841,7 +1841,7 @@ class TestPointwiseRuleValidation(TestCase):
             ("sigmoid", "non_decreasing_unary", 5),
             ("erfc", "non_increasing_unary", 5),
             ("neg", "neg", 6),
-            ("logaddexp", "monotonic_binary", 49),
+            ("logaddexp", "monotonic_binary", 54),
             ("abs", "pointwise_generic", 2),
         ]
 
