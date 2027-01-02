@@ -2986,6 +2986,9 @@ def get_fast_op_impls() -> dict[OpOverload, Callable[..., Any]]:
         (torch.ops.aten.lt.Tensor, torch._refs.lt),
         (torch.ops.aten.gt.Tensor, torch._refs.gt),
         (torch.ops.aten.ge.Tensor, torch._refs.ge),
+        (torch.ops.aten.logical_and.default, torch._refs.logical_and),
+        (torch.ops.aten.logical_or.default, torch._refs.logical_or),
+        (torch.ops.aten.logical_xor.default, torch._refs.logical_xor),
     ):
         register_fast_op_impl(op)(
             make_fast_binary_impl(
