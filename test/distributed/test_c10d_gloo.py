@@ -900,6 +900,163 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
             self.assertTrue(torch.allclose(output, expect))
 
     @requires_gloo()
+    def test_reduce_scatter_rank_local_timeout_and_overlap(self):
+        rank, world = self.rank, self.world_size
+        dist.init_process_group(
+            "gloo",
+            store=c10d.FileStore(self.file_name, world),
+            rank=rank,
+            world_size=world,
+        )
+        pg = dist.group.WORLD
+        opts = c10d.ReduceScatterOptions()
+        if rank == 0:
+            opts.timeout = timedelta(seconds=20)
+
+        # Writing the first result must not corrupt the second input.
+        x = torch.arange(world * 2, dtype=torch.float32) + rank
+        y = torch.empty(2)
+        expected = x.chunk(world)[rank] * world - rank * world + sum(range(world))
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU],
+        ) as prof:
+            pg.reduce_scatter_single_coalesced(
+                [x[:2], y], [torch.ones_like(x), x], opts
+            ).wait()
+        events = {e.key for e in prof.key_averages()}
+        self.assertIn("gloo:reduce_scatter", events)
+        self.assertNotIn("gloo:all_reduce", events)
+        self.assertEqual(x[:2], torch.full_like(y, world))
+        self.assertEqual(y, expected)
+
+        chunks = [torch.full_like(y, rank + i) for i in range(world)]
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU],
+        ) as prof:
+            pg.reduce_scatter([y], [chunks], opts).wait()
+        events = {e.key for e in prof.key_averages()}
+        self.assertIn("gloo:reduce_scatter", events)
+        self.assertNotIn("gloo:all_reduce", events)
+        self.assertEqual(y, torch.full_like(y, rank * world + sum(range(world))))
+        # Subsequent collectives must still agree on the next tag.
+        dist.all_reduce(y)
+        self.assertEqual(y, torch.full_like(y, 2 * world * sum(range(world))))
+
+    @requires_gloo()
+    def test_reduce_scatter_cpu_layouts_and_async(self):
+        rank, world = self.rank, self.world_size
+        dist.init_process_group(
+            "gloo",
+            store=c10d.FileStore(self.file_name, world),
+            rank=rank,
+            world_size=world,
+        )
+        for dtype in (torch.float32, torch.float64):
+            for op in (
+                dist.ReduceOp.SUM,
+                dist.ReduceOp.AVG,
+                dist.ReduceOp.PRODUCT,
+                dist.ReduceOp.MIN,
+                dist.ReduceOp.MAX,
+            ):
+                # Vary both destination and element to detect wrong offsets and strides.
+                data = (
+                    torch.arange(world * 15, dtype=dtype).reshape(world * 3, 5)
+                    + rank
+                    + 1
+                )
+                original = data.clone()
+                expected = data.clone()
+                dist.all_reduce(expected, op=op)
+                expected = expected.chunk(world)[rank]
+                output = torch.empty_like(expected)
+                dist.reduce_scatter_single(output, data, op=op, async_op=True).wait()
+                torch.testing.assert_close(output, expected)
+                torch.testing.assert_close(data, original)
+
+                strided_input = data.t().contiguous().t()
+                strided_output = torch.empty((5, 3), dtype=dtype).t()
+                dist.reduce_scatter_single(strided_output, strided_input, op=op)
+                torch.testing.assert_close(strided_output, expected)
+
+                chunks = list(strided_input.chunk(world))
+                list_output = torch.empty_like(expected)
+                dist.reduce_scatter(list_output, chunks, op=op, async_op=True).wait()
+                torch.testing.assert_close(list_output, expected)
+                torch.testing.assert_close(strided_input, original)
+
+        # The multi-packet exchange may overlap an independent all-to-all.
+        # Both operations use Gloo alltoall slots on the same group.
+        inputs = [
+            torch.arange(world * 262144, dtype=torch.float32) + rank,
+            torch.arange(world * 17, dtype=torch.float64) - rank,
+        ]
+        outputs = [torch.empty_like(x.chunk(world)[rank]) for x in inputs]
+        work = dist.group.WORLD.reduce_scatter_single_coalesced(outputs, inputs)
+        send = torch.arange(world) + rank * world
+        recv = torch.empty_like(send)
+        dist.all_to_all_single(recv, send, async_op=True).wait()
+        work.wait()
+        torch.testing.assert_close(recv, torch.arange(world) * world + rank)
+        for x, y in zip(inputs, outputs, strict=True):
+            expected = x.clone()
+            dist.all_reduce(expected)
+            torch.testing.assert_close(y, expected.chunk(world)[rank])
+        # Exercise an odd, non-power-of-two group. All ranks must create it.
+        if world >= 3:
+            subgroup = dist.new_group(ranks=[0, 1, 2], backend="gloo")
+            if rank < 3:
+                data = torch.arange(6, dtype=torch.float32) + rank
+                result = torch.empty(2)
+                dist.reduce_scatter_single(result, data, group=subgroup)
+                torch.testing.assert_close(
+                    result, torch.arange(6, dtype=torch.float32).chunk(3)[rank] * 3 + 3
+                )
+
+        # Scalar list elements and empty tensors are valid on the fallback.
+        scalar = torch.empty(())
+        dist.reduce_scatter(
+            scalar, [torch.tensor(float(rank + i)) for i in range(world)]
+        )
+        torch.testing.assert_close(
+            scalar, torch.tensor(float(sum(range(world)) + rank * world))
+        )
+        dist.reduce_scatter_single(torch.empty(0), torch.empty(0))
+
+        # Integer bitwise ops must continue through the existing fallback.
+        bits = torch.full((world * 6,), rank + 1, dtype=torch.int32)
+        bits_output = torch.empty(6, dtype=torch.int32)
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU],
+        ) as prof:
+            dist.reduce_scatter_single(bits_output, bits, op=dist.ReduceOp.BOR)
+        self.assertIn("gloo:all_reduce", {e.key for e in prof.key_averages()})
+        expected_bits = 0
+        for value in range(1, world + 1):
+            expected_bits |= value
+        torch.testing.assert_close(
+            bits_output, torch.full_like(bits_output, expected_bits)
+        )
+
+        # Drop input references and wait in reverse submission order.
+        pending = []
+        for i in range(8):
+            result = torch.empty(7)
+            work = dist.reduce_scatter_single(
+                result,
+                torch.arange(world * 7, dtype=torch.float32) + rank + i,
+                async_op=True,
+            )
+            pending.append((work, result))
+        for i in reversed(range(len(pending))):
+            work, result = pending[i]
+            work.wait()
+            expected = (
+                torch.arange(7, dtype=torch.float32) + rank * 7 + i
+            ) * world + sum(range(world))
+            torch.testing.assert_close(result, expected)
+
+    @requires_gloo()
     def test_reduce_scatter(self):
         store = c10d.FileStore(self.file_name, self.world_size)
         dist.init_process_group(
@@ -1935,8 +2092,19 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
         )
         self.assertEqual(output, torch.tensor([float(self.world_size)]))
 
+        # Integer inputs exercise the AllReduce-backed LambdaWork.
+        fallback = torch.empty(1, dtype=torch.int32)
+        work = pg.reduce_scatter_single_coalesced(
+            [fallback], [torch.ones(self.world_size, dtype=torch.int32)]
+        )
+        work.wait()
+        self.assertEqual(
+            WorkResult(work.get_future_result().wait()), WorkResult.SUCCESS
+        )
+        self.assertEqual(fallback, torch.full_like(fallback, self.world_size))
+
         if self.rank == 0:
-            # Only rank 0 joins, so the composed allreduces time out. This must
+            # Only rank 0 joins, so the collective times out. This must
             # be the last op on pg.
             opts = c10d.ReduceScatterOptions()
             opts.timeout = timedelta(milliseconds=1)
