@@ -82,6 +82,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
     run_tests,
     scoped_load_inline,
+    set_default_dtype,
     set_warn_always_context,
     skipCUDANonDefaultStreamIf,
     skipIfCppFakeTensor,
@@ -13365,6 +13366,169 @@ class TestAutogradForwardMode(TestCase):
 # Generic device type autograd tests.
 class TestAutogradDeviceType(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
+
+    def _check_frexp_ad(self, x, grad_out, expected):
+        m, _ = torch.frexp(x)
+        (grad_x,) = torch.autograd.grad(m, x, grad_outputs=grad_out)
+        self.assertEqual(grad_x.dtype, x.dtype)
+        self.assertEqual(grad_x, expected, atol=0, rtol=0)
+
+        with fwAD.dual_level():
+            m_dual, _ = torch.frexp(fwAD.make_dual(x.detach(), grad_out))
+            _, tangent = fwAD.unpack_dual(m_dual)
+        self.assertEqual(tangent.dtype, x.dtype)
+        self.assertEqual(tangent, expected, atol=0, rtol=0)
+
+    @dtypes(torch.float64)
+    def test_frexp_default_dtype_independence(self, device, dtype):
+        # Reverse-mode: exponent=128 overflows float32 exp2(), so default dtype
+        # must not be used.
+        p = torch.tensor(0.75, dtype=dtype, device=device, requires_grad=True)
+        loss = torch.frexp(p * 2.0**128)[0]
+        expected = torch.tensor(1.0, dtype=dtype, device=device)
+
+        with set_default_dtype(torch.float32):
+            (grad_f32,) = torch.autograd.grad(loss, p, retain_graph=True)
+        with set_default_dtype(torch.float64):
+            (grad_f64,) = torch.autograd.grad(loss, p)
+
+        self.assertEqual(grad_f32, expected, atol=0, rtol=0)
+        self.assertEqual(grad_f64, expected, atol=0, rtol=0)
+
+        # Forward-mode AD must likewise be independent of default dtype.
+        p_primal = torch.tensor(0.75, dtype=dtype, device=device)
+        p_tangent = torch.tensor(1.0, dtype=dtype, device=device)
+        for default_dtype in (torch.float32, torch.float64):
+            with set_default_dtype(default_dtype), fwAD.dual_level():
+                m, _ = torch.frexp(fwAD.make_dual(p_primal, p_tangent) * 2.0**128)
+                _, tangent = fwAD.unpack_dual(m)
+            self.assertEqual(tangent, expected, atol=0, rtol=0)
+
+    @dtypes(torch.float64)
+    def test_frexp_double_backward(self, device, dtype):
+        # The mantissa is locally p. In double backward, forming 2**128
+        # in the default dtype would turn unit curvature into infinity.
+        p = torch.tensor(0.75, device=device, dtype=dtype, requires_grad=True)
+        with set_default_dtype(torch.float32):
+            m = torch.frexp(p * 2.0**-128).mantissa
+            (dp,) = torch.autograd.grad(m.square() / 2, p, create_graph=True)
+            (d2p,) = torch.autograd.grad(dp, p)
+        self.assertEqual(dp, p, atol=0, rtol=0)
+        self.assertEqual(d2p, torch.ones_like(p), atol=0, rtol=0)
+
+    @dtypes(torch.float64)
+    def test_ldexp_default_dtype_independence(self, device, dtype):
+        # Verify both reverse-mode and forward-mode AD of ldexp avoid
+        # default-dtype promotion when exponent is an integer tensor.
+        x = torch.tensor([0.75, 0.75], dtype=dtype, device=device, requires_grad=True)
+        exp = torch.tensor([128, -128], dtype=torch.int32, device=device)
+        expected = torch.tensor([2.0**128, 2.0**-128], dtype=dtype, device=device)
+        grad_out = torch.ones_like(x)
+
+        for default_dtype in (torch.float32, torch.float64):
+            with set_default_dtype(default_dtype):
+                y = torch.ldexp(x, exp)
+                (grad_x,) = torch.autograd.grad(y, x, grad_outputs=grad_out)
+            self.assertEqual(grad_x.dtype, dtype)
+            self.assertEqual(grad_x, expected, atol=0, rtol=0)
+
+            with set_default_dtype(default_dtype), fwAD.dual_level():
+                y_dual = torch.ldexp(fwAD.make_dual(x.detach(), grad_out), exp)
+                _, tangent = fwAD.unpack_dual(y_dual)
+            self.assertEqual(tangent.dtype, dtype)
+            self.assertEqual(tangent, expected, atol=0, rtol=0)
+
+    @dtypes(torch.float32)
+    def test_ldexp_scalar_forward_ad_dtype(self, device, dtype):
+        # 0-D _efficientzerotensor for integer `other` must not promote tangent
+        # to float64 via M_LN2 in forward AD (affects vmap(jvp(vjp(frexp)))).
+        x = torch.tensor(1.5, dtype=dtype, device=device)
+        t = torch.tensor(1.0, dtype=dtype, device=device)
+        exp = torch.tensor(2, dtype=torch.int32, device=device)
+        with fwAD.dual_level():
+            y = torch.ldexp(fwAD.make_dual(x, t), exp)
+            _, tangent = fwAD.unpack_dual(y)
+        self.assertEqual(tangent.dtype, dtype)
+        expected = torch.tensor(4.0, dtype=dtype, device=device)
+        self.assertEqual(tangent, expected, atol=0, rtol=0)
+
+    @dtypes(torch.float16)
+    def test_ldexp_fp16_no_intermediate_overflow(self, device, dtype):
+        # Exponents 20, -25, and 35 overflow/underflow 2**other in fp16 on
+        # devices without ldexp_stub; zero grad must stay 0 (not 0*inf = NaN).
+        x = torch.ones(4, dtype=dtype, device=device, requires_grad=True)
+        exp = torch.tensor([20, 20, -25, 35], dtype=torch.int32, device=device)
+        grad_out = torch.tensor(
+            [2.0**-10, 0.0, -2.0, 2.0**-24], dtype=dtype, device=device
+        )
+        expected = torch.tensor(
+            [1024.0, 0.0, -(2.0**-24), 2048.0], dtype=dtype, device=device
+        )
+
+        y = torch.ldexp(x, exp)
+        (grad_x,) = torch.autograd.grad(y, x, grad_outputs=grad_out)
+        self.assertEqual(grad_x.dtype, dtype)
+        self.assertEqual(grad_x, expected, atol=0, rtol=0)
+
+        with fwAD.dual_level():
+            y_dual = torch.ldexp(fwAD.make_dual(x.detach(), grad_out), exp)
+            _, tangent = fwAD.unpack_dual(y_dual)
+        self.assertEqual(tangent.dtype, dtype)
+        self.assertEqual(tangent, expected, atol=0, rtol=0)
+
+    @dtypes(torch.float16)
+    def test_frexp_fp16_no_intermediate_overflow(self, device, dtype):
+        # Under default_dtype=float16, exp2(16) overflows fp16 (max 65504);
+        # under default_dtype=float32, the old forward-AD tangent widened to fp32.
+        x = torch.tensor([49152.0], dtype=dtype, device=device, requires_grad=True)
+        m, e = torch.frexp(x)
+        self.assertEqual(e, torch.tensor([16], dtype=torch.int32, device=device))
+
+        g = torch.full_like(x, 256.0)
+        expected = torch.tensor([2.0**-8], dtype=dtype, device=device)
+        for default_dtype in (torch.float16, torch.float32):
+            with set_default_dtype(default_dtype):
+                self._check_frexp_ad(x, g, expected)
+
+        # FP16 subnormal (e=-23): grad=2**-10 gives 8192 (not inf) and
+        # grad=0 gives 0 (not NaN).
+        sub = torch.tensor(
+            [2.0**-24, 2.0**-24], dtype=dtype, device=device, requires_grad=True
+        )
+        grad_sub = torch.tensor([2.0**-10, 0.0], dtype=dtype, device=device)
+        expected_sub = torch.tensor([8192.0, 0.0], dtype=dtype, device=device)
+        self._check_frexp_ad(sub, grad_sub, expected_sub)
+
+    @dtypes(*floating_types_and(torch.half, torch.bfloat16))
+    def test_frexp_grad_edge_cases(self, device, dtype):
+        for values, expected_vals in (
+            ([0.0, -0.0], [1.0, 1.0]),
+            ([1.5, -3.25], [0.5, 0.25]),
+        ):
+            x = torch.tensor(values, dtype=dtype, device=device, requires_grad=True)
+            g = torch.ones_like(x)
+            expected = torch.tensor(expected_vals, dtype=dtype, device=device)
+            self._check_frexp_ad(x, g, expected)
+
+    @dtypes(*floating_types_and(torch.half, torch.bfloat16))
+    def test_frexp_grad_subnormals(self, device, dtype):
+        bits_dtype, scale, e0 = {
+            torch.float16: (torch.int16, -10, -23),
+            torch.bfloat16: (torch.int16, -100, -132),
+            torch.float32: (torch.int32, -100, -148),
+            torch.float64: (torch.int64, -1000, -1073),
+        }[dtype]
+        sub = torch.tensor([1, 2, 1], dtype=bits_dtype, device=device).view(dtype)
+        sub = sub.detach().requires_grad_(True)
+        grad_out = torch.tensor(
+            [2.0**scale, 2.0**scale, 0.0], dtype=dtype, device=device
+        )
+        expected = torch.tensor(
+            [2.0 ** (scale - e0), 2.0 ** (scale - (e0 + 1)), 0.0],
+            dtype=dtype,
+            device=device,
+        )
+        self._check_frexp_ad(sub, grad_out, expected)
 
     @dtypes(torch.float16)
     def test_logsumexp_jvp_fp16_overflow(self, device, dtype):

@@ -841,6 +841,18 @@ def sample_inputs_ldexp(op_info, device, dtype, requires_grad, **kwargs):
         )
         yield SampleInput(x, args=(exponent,))
 
+    if dtype == torch.float64:
+        x = make_tensor(
+            (2,),
+            device=device,
+            dtype=dtype,
+            low=0.5,
+            high=1.0,
+            requires_grad=requires_grad,
+        )
+        exponent = torch.tensor([128, 129], device=device, dtype=torch.int32)
+        yield SampleInput(x, args=(exponent,))
+
 
 def error_inputs_arange(op, device, **kwargs):
     yield ErrorInput(SampleInput(0, args=(3, 0)), error_type=RuntimeError, error_regex='step must be nonzero')
