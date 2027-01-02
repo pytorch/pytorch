@@ -32,6 +32,7 @@ try:
         test_functions_attributes,
         test_functions_descriptors,
         test_functions_dict,
+        test_functions_full,
         test_functions_iter,
         test_functions_local_classes,
         test_functions_math,
@@ -106,6 +107,7 @@ except ImportError:
     import test_functions_attributes
     import test_functions_descriptors
     import test_functions_dict
+    import test_functions_full
     import test_functions_iter
     import test_functions_local_classes
     import test_functions_math
@@ -217,6 +219,7 @@ tests = [
     test_functions_size.FunctionSizeTests,
     test_functions_attributes.FunctionAttributeTests,
     test_functions_local_classes.LocalClassTests,
+    test_functions_full.FullFillValueTests,
     test_global.TestGlobals,
     test_guards.GuardTests,
     test_hooks.HooksTests,
