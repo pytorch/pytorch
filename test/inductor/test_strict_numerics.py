@@ -10,6 +10,7 @@ import unittest
 from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any, NamedTuple
+from unittest import mock
 
 
 # Native reductions register during import, so enable the rollout first.
@@ -20,7 +21,7 @@ import torch
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._inductor import config, metrics
 from torch._inductor.test_case import TestCase
-from torch._inductor.utils import run_and_get_code
+from torch._inductor.utils import run_and_get_code, run_and_get_cpp_code
 from torch._native.ops.reductions.inner_tree_plan import (
     compute_inner_tree_params,
     vec_size,
@@ -649,6 +650,42 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
             graph_code=("tl.where",),
         )
 
+    def test_aot_dynamic_sum_not_specialized(self, device):
+        # AOT code checks no guards, so planning the strict order must neither
+        # specialize a dynamic reduction size nor guard the caller's program.
+        from torch._inductor.graph import GraphLowering
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return x.sum(-1), x * 2
+
+        ep = torch.export.export(
+            Model(),
+            (torch.randn(8, 300, device=device),),
+            dynamic_shapes={"x": {1: torch.export.Dim("n", min=2, max=4096)}},
+        )
+        sizes = []
+
+        def lower_only(graph):
+            for out in graph.graph_outputs:
+                sizes.append([graph.sizevars.simplify(s) for s in out.get_size()])
+            raise RuntimeError("stop after lowering")
+
+        with (
+            config.patch(numerics="strict"),
+            mock.patch(
+                "torch._inductor.lowering.has_triton_reduction_ordering",
+                return_value=True,
+            ),
+            mock.patch.object(GraphLowering, "codegen_with_cpp_wrapper", lower_only),
+            self.assertRaisesRegex(Exception, "stop after lowering"),
+        ):
+            torch._inductor.aoti_compile_and_package(ep)
+        self.assertFalse(sizes[1][1].is_number)
+        (x,) = ep.graph.find_nodes(op="placeholder")
+        n = x.meta["val"].shape[1].node
+        self.assertFalse(n.shape_env.replace(n.expr).is_number)
+
 
 instantiate_device_type_tests(StrictNumericsCompileTest, globals(), only_for="cuda")
 
@@ -1142,6 +1179,37 @@ class StrictNumericsTest(StrictNumericsTestCase):
         if kind == "split":
             self.assertEqual(code.count(INNER_TREE_CALL), 2)
         self.assertIn("tensor_descriptor" if kind == "split" else "tl.store", code)
+
+    @parametrize("bounds", ((257, 512), (2, 4096)), name_fn=lambda b: f"{b[0]}_{b[1]}")
+    def test_aot_dynamic_sum(self, device, bounds):
+        # The package serves every size of a dynamic reduction: in eager's order
+        # when the order's plan is the same over the whole range (R0_BLOCK 512
+        # from 257 to 512), in the default order otherwise.
+        low, high = bounds
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return x.sum(-1), x * 2
+
+        ep = torch.export.export(
+            Model(),
+            (torch.randn(8, 300, device=device),),
+            dynamic_shapes={"x": {1: torch.export.Dim("n", min=low, max=high)}},
+        )
+        one_plan = (low, high) == (257, 512)
+        with config.patch({"numerics": "strict", **_NO_CACHES}):
+            path, code = run_and_get_cpp_code(
+                torch._inductor.aoti_compile_and_package, ep
+            )
+        self.assertEqual(INNER_TREE_CALL in code, one_plan)
+        compiled = torch._inductor.aoti_load_package(path)
+        for n in (low, 300, 301, high):
+            x = torch.randn(8, n, device=device)
+            total, doubled = compiled(x)
+            self.assertEqual(doubled, x * 2)
+            self.assertEqual(total, x.sum(-1))
+            if one_plan:
+                self._assert_eager_equal(total, x.sum(-1))
 
 
 instantiate_device_type_tests(StrictNumericsTest, globals(), only_for="cuda")
