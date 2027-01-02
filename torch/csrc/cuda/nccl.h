@@ -72,14 +72,19 @@ enum class ncclDataType {
 };
 
 // RAII helper class to manage NCCL group API and CUDA free mutex.
-// The destructor is allowed to throw since this helper class only
-// manages group and lock lifetimes.
+// The destructor throws when ncclGroupEnd fails, unless an exception was
+// already in flight when this object was constructed (i.e.
+// std::uncaught_exceptions() increased since construction). In that case
+// ncclGroupEnd is still called to close the group, but its result is ignored
+// and logged at ERROR level to avoid a double-throw that would call
+// std::terminate.
 struct TORCH_CUDA_CPP_API AutoNcclGroup {
   AutoNcclGroup();
   AutoNcclGroup(ncclComm_t comm, bool comm_nonblocking);
   ~AutoNcclGroup() noexcept(false);
   ncclComm_t comm_;
   bool comm_nonblocking_;
+  int uncaught_on_entry_;
 };
 
 // NOTE: this is exposed only so that python_nccl.cpp can some of these helpers.
