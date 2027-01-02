@@ -13975,6 +13975,17 @@ class TestNNDeviceType(NNTestCase):
         F.silu(x).backward()
         self.assertEqual(x.grad, torch.ones_like(x), atol=0, rtol=0)
 
+    @expectedFailureMPS  # the separate MPS kernel still overflows
+    @dtypes(torch.float32, torch.bfloat16, torch.float64)
+    def test_gelu_tanh_backward_large_inputs(self, device, dtype):
+        # x^2 overflows here while 1 - tanh(...)^2 is already 0, which used to give
+        # 0 * inf = NaN. 67 elements cover both the vectorized loop and its tail.
+        value = 1e160 if dtype == torch.float64 else 1e20
+        for sign, expected in ((1, 1.0), (-1, 0.0)):
+            x = torch.full((67,), sign * value, device=device, dtype=dtype, requires_grad=True)
+            F.gelu(x, approximate='tanh').sum().backward()
+            self.assertEqual(x.grad, torch.full_like(x, expected), atol=0, rtol=0)
+
     def test_mish_inplace_overlap(self, device):
         x = torch.randn((1, 6), device=device).expand((6, 6))
         with self.assertRaisesRegex(RuntimeError, 'unsupported operation'):
