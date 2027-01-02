@@ -638,8 +638,9 @@ mobile::Module _load_for_mobile(
       filename, device, extra_files, kDefaultMobileLoadOptions);
 }
 
-mobile::Module _load_for_mobile(
-    const std::string& filename,
+template <typename Path>
+static mobile::Module loadMobileFromFile(
+    const Path& filename,
     std::optional<at::Device> device,
     ExtraFilesMap& extra_files,
     uint64_t module_load_options) {
@@ -648,7 +649,8 @@ mobile::Module _load_for_mobile(
 #endif
   auto observer = torch::observerConfig().getModuleObserver();
   if (observer) {
-    extra_files.insert(std::make_pair("model_path", filename));
+    extra_files.emplace(
+        "model_path", caffe2::serialize::detail::filenameString(filename));
   }
   auto format = getFileFormat(filename);
 
@@ -663,6 +665,22 @@ mobile::Module _load_for_mobile(
       std::move(rai), device, extra_files, module_load_options);
 }
 
+mobile::Module _load_for_mobile(
+    const std::string& filename,
+    std::optional<at::Device> device,
+    ExtraFilesMap& extra_files,
+    uint64_t module_load_options) {
+  return loadMobileFromFile(filename, device, extra_files, module_load_options);
+}
+
+mobile::Module _load_for_mobile(
+    const std::filesystem::path& filename,
+    std::optional<at::Device> device,
+    ExtraFilesMap& extra_files,
+    uint64_t module_load_options) {
+  return loadMobileFromFile(filename, device, extra_files, module_load_options);
+}
+
 TORCH_API mobile::Module _load_for_mobile(
     std::unique_ptr<ReadAdapterInterface> rai,
     std::optional<c10::Device> device,
@@ -674,8 +692,9 @@ TORCH_API mobile::Module _load_for_mobile(
       data, size, device, extra_files, module_load_options);
 }
 
-void _load_extra_only_for_mobile(
-    const std::string& filename,
+template <typename Path>
+static void loadExtraOnlyFromFile(
+    const Path& filename,
     std::optional<at::Device> device,
     ExtraFilesMap& extra_files) {
   auto observer = torch::observerConfig().getModuleObserver();
@@ -698,13 +717,29 @@ void _load_extra_only_for_mobile(
       // TODO: the current flatbuffers implementation will always load the
       // whole module including the extra files. Ideally it should be
       // possible to just get the extra files given data
-      load_mobile_module_from_file(filename, std::nullopt, &extra_files);
+      auto [data, size] = get_file_content(filename.c_str());
+      parse_and_initialize_mobile_module(
+          std::move(data), size, std::nullopt, &extra_files);
       break;
     }
     default: {
       TORCH_CHECK(false, "Format error");
     }
   }
+}
+
+void _load_extra_only_for_mobile(
+    const std::string& filename,
+    std::optional<at::Device> device,
+    ExtraFilesMap& extra_files) {
+  loadExtraOnlyFromFile(filename, device, extra_files);
+}
+
+void _load_extra_only_for_mobile(
+    const std::filesystem::path& filename,
+    std::optional<at::Device> device,
+    ExtraFilesMap& extra_files) {
+  loadExtraOnlyFromFile(filename, device, extra_files);
 }
 
 namespace mobile {

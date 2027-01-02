@@ -2,6 +2,7 @@
 #include <torch/csrc/jit/mobile/module.h>
 #include <torch/csrc/jit/mobile/parse_operators.h>
 
+#include <filesystem>
 #include <istream>
 #include <memory>
 
@@ -41,12 +42,40 @@ TORCH_API mobile::Module _load_for_mobile(
     uint64_t module_load_options);
 
 TORCH_API mobile::Module _load_for_mobile(
+    const std::filesystem::path& filename,
+    std::optional<at::Device> device,
+    ExtraFilesMap& extra_files,
+    uint64_t module_load_options = kDefaultMobileLoadOptions);
+
+inline mobile::Module _load_for_mobile(
+    const char* filename,
+    std::optional<at::Device> device,
+    ExtraFilesMap& extra_files,
+    uint64_t module_load_options = kDefaultMobileLoadOptions) {
+  return _load_for_mobile(
+      std::string(filename), device, extra_files, module_load_options);
+}
+
+TORCH_API mobile::Module _load_for_mobile(
     std::istream& in,
     std::optional<at::Device> device = std::nullopt);
 
 TORCH_API mobile::Module _load_for_mobile(
     const std::string& filename,
     std::optional<at::Device> device = std::nullopt);
+
+inline mobile::Module _load_for_mobile(
+    const std::filesystem::path& filename,
+    std::optional<at::Device> device = std::nullopt) {
+  ExtraFilesMap extra_files;
+  return _load_for_mobile(filename, device, extra_files);
+}
+
+inline mobile::Module _load_for_mobile(
+    const char* filename,
+    std::optional<at::Device> device = std::nullopt) {
+  return _load_for_mobile(std::string(filename), device);
+}
 
 TORCH_API mobile::Module _load_for_mobile(
     std::unique_ptr<ReadAdapterInterface> rai,
@@ -64,10 +93,22 @@ TORCH_API mobile::Module _load_for_mobile(
  * generated.
  *
  */
-void _load_extra_only_for_mobile(
+TORCH_API void _load_extra_only_for_mobile(
     const std::string& filename,
     std::optional<at::Device> device,
     ExtraFilesMap& extra_files);
+
+TORCH_API void _load_extra_only_for_mobile(
+    const std::filesystem::path& filename,
+    std::optional<at::Device> device,
+    ExtraFilesMap& extra_files);
+
+inline void _load_extra_only_for_mobile(
+    const char* filename,
+    std::optional<at::Device> device,
+    ExtraFilesMap& extra_files) {
+  _load_extra_only_for_mobile(std::string(filename), device, extra_files);
+}
 
 // Currently used by both mobile/import.cpp and model_compatibility.cpp.
 // Should be removed after model_compatibility.cpp start using simplified

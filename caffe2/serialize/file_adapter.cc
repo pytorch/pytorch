@@ -1,4 +1,5 @@
 #include "caffe2/serialize/file_adapter.h"
+#include "caffe2/serialize/file_path.h"
 #include <c10/util/Exception.h>
 #include <cerrno>
 #include <cstdio>
@@ -7,9 +8,10 @@
 namespace caffe2 {
 namespace serialize {
 
-FileAdapter::RAIIFile::RAIIFile(const std::string& file_name) {
-  fp_ = fopen(file_name.c_str(), "rb");
-  if (fp_ == nullptr) {
+template <typename Path>
+static FILE* openFileChecked(const Path& file_name) {
+  auto* fp = detail::openFile(file_name.c_str());
+  if (fp == nullptr) {
     auto old_errno = errno;
 #if defined(_WIN32) && (defined(__MINGW32__) || defined(_MSC_VER))
     char buf[1024];
@@ -27,9 +29,16 @@ FileAdapter::RAIIFile::RAIIFile(const std::string& file_name) {
         " on fopen: ",
         error_msg,
         ", file path: ",
-        file_name);
+        detail::filenameString(file_name));
   }
+  return fp;
 }
+
+FileAdapter::RAIIFile::RAIIFile(const std::string& file_name)
+    : fp_(openFileChecked(file_name)) {}
+
+FileAdapter::RAIIFile::RAIIFile(const std::filesystem::path& file_name)
+    : fp_(openFileChecked(file_name)) {}
 
 FileAdapter::RAIIFile::~RAIIFile() {
   if (fp_ != nullptr) {
@@ -39,6 +48,15 @@ FileAdapter::RAIIFile::~RAIIFile() {
 
 // FileAdapter directly calls C file API.
 FileAdapter::FileAdapter(const std::string& file_name) : file_(file_name) {
+  init();
+}
+
+FileAdapter::FileAdapter(const std::filesystem::path& file_name)
+    : file_(file_name) {
+  init();
+}
+
+void FileAdapter::init() {
   const int fseek_ret = fseek(file_.fp_, 0L, SEEK_END);
   TORCH_CHECK(fseek_ret == 0, "fseek returned ", fseek_ret);
 #if defined(_MSC_VER)

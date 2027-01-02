@@ -10,6 +10,7 @@
 
 #include <c10/core/CPUAllocator.h>
 #include <c10/core/impl/alloc_cpu.h>
+#include <caffe2/serialize/file_path.h>
 #include <caffe2/serialize/read_adapter_interface.h>
 
 #if defined(HAVE_MMAP)
@@ -114,7 +115,13 @@ static inline FileFormat getFileFormat(const std::string& filename) {
 }
 
 // NOLINTNEXTLINE(facebook-hte-NamespaceScopedStaticDeclaration)
-static void file_not_found_error() {
+static inline FileFormat getFileFormat(const std::filesystem::path& filename) {
+  std::ifstream data(filename, std::ifstream::binary);
+  return getFileFormat(data);
+}
+
+// NOLINTNEXTLINE(facebook-hte-NamespaceScopedStaticDeclaration)
+static inline void file_not_found_error() {
   std::stringstream message;
   message << "Error while opening file: ";
   if (errno == ENOENT) {
@@ -125,9 +132,10 @@ static void file_not_found_error() {
   TORCH_CHECK(false, std::move(message).str());
 }
 
+template <typename Char>
 // NOLINTNEXTLINE(facebook-hte-NamespaceScopedStaticDeclaration)
 static inline std::tuple<std::shared_ptr<char>, size_t> get_file_content(
-    const char* filename) {
+    const Char* filename) {
 #if defined(HAVE_MMAP)
   int fd = open(filename, O_RDONLY);
   if (fd < 0) {
@@ -142,7 +150,7 @@ static inline std::tuple<std::shared_ptr<char>, size_t> get_file_content(
   auto deleter = [statbuf](char* ptr) { munmap(ptr, statbuf.st_size); };
   std::shared_ptr<char> data(reinterpret_cast<char*>(ptr), deleter);
 #else
-  FILE* f = fopen(filename, "rb");
+  FILE* f = caffe2::serialize::detail::openFile(filename);
   if (f == nullptr) {
     file_not_found_error();
   }
@@ -154,8 +162,12 @@ static inline std::tuple<std::shared_ptr<char>, size_t> get_file_content(
   std::shared_ptr<char> data(
       static_cast<char*>(c10::alloc_cpu(buffer_size)), c10::free_cpu);
   auto nread = fread(data.get(), size, 1, f);
-  TORCH_CHECK(nread == 1, "Failed to read file: ", filename);
   fclose(f);
+  TORCH_CHECK(
+      nread == 1,
+      "Failed to read file: ",
+      caffe2::serialize::detail::filenameString(
+          std::basic_string<Char>(filename)));
 #endif
   return std::make_tuple(data, size);
 }
