@@ -121,10 +121,7 @@ class RecompileUxTests(torch._dynamo.test_case.TestCase):
             .startswith("torch._dynamo hit config.recompile_limit")
         )
 
-    @unittest.skipIf(
-        not torch.cuda.is_available() and not torch.xpu.is_available(),
-        "requires cuda or xpu",
-    )
+    @unittest.skipIf(not torch.accelerator.is_available(), "requires an accelerator")
     def test_nvfuser_guards(self):
         # we may want to model dynamo's guards sufficiently after nvfuser's ProfilingExecutor guards
         # such that we ensure dynamo is in charge of all the recompilations at the top level,
