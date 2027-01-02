@@ -119,6 +119,7 @@ if TYPE_CHECKING:
 
     from .descriptors import MethodDescriptorVariable
     from .tensor import TensorVariable
+    from .torch import AllowInGraphKind
 
 
 _F = TypeVar("_F", bound=Callable[..., Any])
@@ -1561,18 +1562,12 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
         func = self.get_function()
 
         if is_nonstrict_trace_callable(func):
-            call_args = [*self.self_args(), *args]
-            var = SourcelessBuilder.create_internal_torch_function(
-                func, kind=variables.torch.AllowInGraphKind.NONSTRICT_TRACE
-            )
-            return var.call_function(tx, call_args, kwargs)
+            kind = variables.torch.AllowInGraphKind.NONSTRICT_TRACE
+            return self._call_as_torch_function(tx, func, kind, args, kwargs)
 
         if is_leaf_function(func):
-            call_args = [*self.self_args(), *args]
-            var = SourcelessBuilder.create_internal_torch_function(
-                func, kind=variables.torch.AllowInGraphKind.LEAF_FUNCTION
-            )
-            return var.call_function(tx, call_args, kwargs)
+            kind = variables.torch.AllowInGraphKind.LEAF_FUNCTION
+            return self._call_as_torch_function(tx, func, kind, args, kwargs)
 
         # For nn.Module methods, redirecting to NNModuleVariable.call_method for optimized solution
         # rather than simple inlining. E.g, putting `call_method` op in FX graph for `forward` method
@@ -1608,22 +1603,7 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
                 func
             ).call_function(tx, [self.im_self, *args], kwargs)
         elif func is torch.cuda.use_mem_pool._recreate_cm:
-            # A function decorated with use_mem_pool: rebuild the context from
-            # the decorator's arguments, as for the `with` form.
-            args_var = self.im_self.tp_getattro_impl(tx, "_args")
-            no_grow = self.im_self.tp_getattro_impl(tx, "_no_grow")
-            if not (
-                no_grow.is_python_constant() and no_grow.as_python_constant() is False
-            ):
-                unimplemented(
-                    gb_type="torch.cuda.use_mem_pool with no_grow",
-                    context=f"no_grow={no_grow}",
-                    explanation="Dynamo doesn't support torch.cuda.use_mem_pool(no_grow=True).",
-                    hints=["Enter the context outside the compiled region."],
-                )
-            use_mem_pool = torch.cuda.use_mem_pool
-            ctx = SourcelessBuilder.create_internal_torch_ctx_manager(use_mem_pool)
-            return ctx.call_function(tx, args_var.unpack_var_sequence(tx), {})
+            return self._call_use_mem_pool_recreate_cm(tx)
         if self.is_constant:
             fn = getattr(self.im_self.value, func.__name__)  # type: ignore[attr-defined]
             return invoke_and_store_as_constant(tx, fn, self.get_name(), args, kwargs)
@@ -1673,6 +1653,40 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
         # self_args() supplies im_self.
         # https://github.com/python/cpython/blob/v3.13.0/Objects/classobject.c#L61
         return super().call_function(tx, args, kwargs)
+
+    def _call_as_torch_function(
+        self,
+        tx: "InstructionTranslatorBase",
+        func: Callable[..., Any],
+        kind: "AllowInGraphKind",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        from .builder import SourcelessBuilder
+
+        call_args = [*self.self_args(), *args]
+        var = SourcelessBuilder.create_internal_torch_function(func, kind=kind)
+        return var.call_function(tx, call_args, kwargs)
+
+    def _call_use_mem_pool_recreate_cm(
+        self, tx: "InstructionTranslatorBase"
+    ) -> VariableTracker:
+        # A function decorated with use_mem_pool: rebuild the context from
+        # the decorator's arguments, as for the `with` form.
+        from .builder import SourcelessBuilder
+
+        args_var = self.im_self.tp_getattro_impl(tx, "_args")
+        no_grow = self.im_self.tp_getattro_impl(tx, "_no_grow")
+        if not (no_grow.is_python_constant() and no_grow.as_python_constant() is False):
+            unimplemented(
+                gb_type="torch.cuda.use_mem_pool with no_grow",
+                context=f"no_grow={no_grow}",
+                explanation="Dynamo doesn't support torch.cuda.use_mem_pool(no_grow=True).",
+                hints=["Enter the context outside the compiled region."],
+            )
+        use_mem_pool = torch.cuda.use_mem_pool
+        ctx = SourcelessBuilder.create_internal_torch_ctx_manager(use_mem_pool)
+        return ctx.call_function(tx, args_var.unpack_var_sequence(tx), {})
 
     def tp_descr_get_impl(
         self,
