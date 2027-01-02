@@ -164,8 +164,9 @@ class File {
         break;
       }
 #endif
-      const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
-          std::chrono::steady_clock::now() - start);
+      const auto elapsed =
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::steady_clock::now() - start);
       if (timeout != c10d::Store::kNoTimeout && elapsed > timeout) {
         break;
       }
@@ -385,8 +386,9 @@ std::vector<uint8_t> FileStore::get(const std::string& key) {
       // No new entries; release the shared lock and sleep for a bit
       lock.unlock();
       l.unlock();
-      const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
-          std::chrono::steady_clock::now() - start);
+      const auto elapsed =
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::steady_clock::now() - start);
       if (timeout_ != kNoTimeout && elapsed > timeout_) {
         auto err = c10::str(
             "Timeout waiting for key: ",
@@ -481,7 +483,7 @@ void FileStore::wait(
   // shared filesystems (such as NFS).
   const auto start = std::chrono::steady_clock::now();
   while (!check(keys)) {
-    const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - start);
     if (timeout != kNoTimeout && elapsed > timeout) {
       TORCH_CHECK(false, "Wait timeout");
