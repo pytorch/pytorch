@@ -174,6 +174,13 @@ if TYPE_CHECKING:
     from torch.fx.experimental.proxy_tensor import _DecompositionTable
     from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
+
+class _WeakrefableList(list[Any]):
+    """A parameter list that finalizers can track without retaining its tensors."""
+
+    __slots__ = ("__weakref__",)
+
+
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
 
@@ -1061,7 +1068,7 @@ def prepare_aot_config(
     buffers_len = len(buffers_flat)
 
     params_buffers = {**params, **buffers}
-    params_buffers_flat = params_flat + buffers_flat
+    params_buffers_flat = _WeakrefableList(itertools.chain(params_flat, buffers_flat))
 
     full_args = [*params_flat, *buffers_flat, *args]
 
@@ -1078,9 +1085,12 @@ def prepare_aot_config(
         # buffers
         tracing_context.params_flat = params_buffers_flat
         (
-            tracing_context.params_flat_unwrap_subclasses,
+            unwrapped_params,
             tracing_context.params_unwrapped_to_flat_index,
         ) = unwrap_tensor_subclasses_with_indices_to_original(params_buffers_flat)
+        tracing_context.params_flat_unwrap_subclasses = _WeakrefableList(
+            unwrapped_params
+        )
 
     # TODO: Might be nice to hold on to the Dynamo source here in full_args_descs!
     (
@@ -1349,7 +1359,8 @@ def aot_module_simplified(
         # https://github.com/pytorch/pytorch/pull/122535/files#r1560096481
         @simple_wraps(compiled_fn)
         def forward(runtime_args: list[Any]) -> Any:
-            flat_args = [*params_buffers_flat, *runtime_args]
+            flat_args = params_buffers_flat.copy()
+            flat_args.extend(runtime_args)
             runtime_args.clear()
             return runtime_fn(flat_args)
 
@@ -1360,8 +1371,10 @@ def aot_module_simplified(
         # convention.  This should get fixed...
         # NB: GraphModule/nn.Module rely on the non-boxed calling convention here
         @simple_wraps(compiled_fn)
-        def forward(*runtime_args: tuple[Any]) -> Any:
-            return runtime_fn([*params_buffers_flat, *runtime_args])
+        def forward(*runtime_args: Any) -> Any:
+            flat_args = params_buffers_flat.copy()
+            flat_args.extend(runtime_args)
+            return runtime_fn(flat_args)
 
     # Just for convenience
     forward.zero_grad = mod.zero_grad  # type: ignore[attr-defined]

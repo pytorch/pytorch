@@ -90,6 +90,7 @@ from torch.fx.experimental.symbolic_shapes import (
 from torch.fx.node import Target
 from torch.fx.passes.runtime_assert import insert_deferred_runtime_asserts
 from torch.utils._ordered_set import OrderedSet
+from torch.utils.weak import WeakIdKeyDictionary
 
 from . import config, exc, logging as torchdynamo_logging, variables
 from ._subgraph_tracer import SubgraphTracer
@@ -110,6 +111,7 @@ from .bytecode_transformation import (
     make_compiled_fn_name,
     unique_id_unbound_in,
 )
+from .code_context import code_context
 from .codegen import PyCodegen
 from .current_scope_id import enter_new_scope
 from .device_interface import get_interface_for_device
@@ -784,6 +786,18 @@ def noop_graph_call(*args: Any, **kwargs: Any) -> tuple[Any, ...]:
     return ()
 
 
+@dataclass
+class _OptimizerCleanupGroup:
+    owners: list[torch.optim.Optimizer]
+    names: set[str] = dc_field(default_factory=set)
+    flat_indices: set[int] = dc_field(default_factory=set)
+    unwrapped_indices: set[int] = dc_field(default_factory=set)
+
+
+class _OptimizerTensorLifetime:
+    """Kept alive until all optimizers sharing a tensor group are destroyed."""
+
+
 class OutputGraph(OutputGraphCommon):
     """
     Wrapper class to hold outputs of InstructionTranslator.  Mainly the
@@ -837,6 +851,11 @@ class OutputGraph(OutputGraphCommon):
         # OutputGraph so nested higher-order-op tracers observe the same mode.
         self.generator_reconstruction_mode = GeneratorReconstructionMode.OFF
         self.tracers = [SubgraphTracer(self, is_export=export)]
+        # Only graphs that trace the optimizer or resume that trace own cleanup.
+        resume_tensors = code_context.get_context(f_code).get("optimizer_tensors")
+        self.optimizer_tensors: WeakIdKeyDictionary = (
+            WeakIdKeyDictionary() if resume_tensors is None else resume_tensors.copy()
+        )
         # Map from graph input's `Source` to its `VariableTracker` to
         # de-duplicate graph inputs by source and reuse the tracker
         self.input_source_to_var: dict[Source, VariableTracker] = {}
@@ -3983,17 +4002,28 @@ class OutputGraph(OutputGraphCommon):
                     maybe_set_fake_device(example_inputs[idx], snapshot_device)
 
             gm.graph.lint()
-            if is_noop_graph(gm):
-                # The graph can still be empty here even though the early check
-                # in this function passed: we decided to compile because there
-                # were outputs, and pruning then established that every one of
-                # them is an input or a constant that codegen emits directly.
-                # Handing that to the backend costs a metadata pass, a joint
-                # trace and a cache miss for a function with nothing in it.
-                compiled_fn = noop_graph_call
-            else:
-                with self.restore_global_state():
-                    compiled_fn = self.call_user_compiler(gm, example_inputs)
+            try:
+                if is_noop_graph(gm):
+                    # The graph can still be empty here even though the early check
+                    # in this function passed: we decided to compile because there
+                    # were outputs, and pruning then established that every one of
+                    # them is an input or a constant that codegen emits directly.
+                    # Handing that to the backend costs a metadata pass, a joint
+                    # trace and a cache miss for a function with nothing in it.
+                    compiled_fn = noop_graph_call
+                else:
+                    with self.restore_global_state():
+                        compiled_fn = self.call_user_compiler(gm, example_inputs)
+            except BaseException:
+                try:
+                    self.register_optimizer_finalizers(gm, register_guards=False)
+                except Exception:
+                    log.debug(
+                        "Failed to register optimizer finalizers after backend error",
+                        exc_info=True,
+                    )
+                raise
+            self.register_optimizer_finalizers(gm)
 
             from torch.fx._lazy_graph_module import _LazyGraphModule
 
@@ -4459,6 +4489,120 @@ class OutputGraph(OutputGraphCommon):
         self.unspec_variable_map.clear()
         self.backward_state.clear()
         self._pending_event_record_violations.clear()
+
+    def register_optimizer_finalizers(
+        self, gm: fx.GraphModule, *, register_guards: bool = True
+    ) -> None:
+        """Release captured tensors after their last registered optimizer owner dies.
+
+        Run after the backend, including on failure, because AOTAutograd populates
+        the TracingContext parameter lists during compilation. Clear owned slots
+        in place to preserve the positions of tensors belonging to other owners.
+
+        Install lifetime guards so cached code cannot read cleared tensors. On
+        backend failure, only register cleanup because there is no code to reuse.
+        """
+        from .variables.optimizer import _optimizer_tensor_owners
+
+        if not self.optimizer_tensors:
+            return
+
+        tc = self.tracing_context
+        groups: dict[tuple[int, ...], _OptimizerCleanupGroup] = {}
+        groups_by_tensor = WeakIdKeyDictionary()
+
+        def get_group(tensor: torch.Tensor | None) -> _OptimizerCleanupGroup | None:
+            if tensor is None or tensor not in self.optimizer_tensors:
+                return None
+            group = groups_by_tensor.get(tensor)
+            if group is None:
+                owners = list(_optimizer_tensor_owners.get(tensor, ()))
+                if not owners:
+                    return None
+                key = tuple(sorted(id(owner) for owner in owners))
+                group = groups.get(key)
+                if group is None:
+                    group = groups[key] = _OptimizerCleanupGroup(owners)
+                groups_by_tensor[tensor] = group
+            return group
+
+        for name, tensor in itertools.chain(
+            gm._parameters.items(), gm._buffers.items()
+        ):
+            if (group := get_group(tensor)) is not None:
+                group.names.add(name)
+
+        groups_by_flat_index: dict[int, _OptimizerCleanupGroup] = {}
+        for index, tensor in enumerate(tc.params_flat or ()):
+            if (group := get_group(tensor)) is not None:
+                group.flat_indices.add(index)
+                groups_by_flat_index[index] = group
+
+        if not groups:
+            return
+
+        original_indices = tc.params_unwrapped_to_flat_index
+        for index, tensor in enumerate(tc.params_flat_unwrap_subclasses or ()):
+            if (
+                tensor is not None
+                and (group := groups_by_tensor.get(tensor)) is not None
+            ):
+                group.unwrapped_indices.add(index)
+            if original_indices is not None and index < len(original_indices):
+                group = groups_by_flat_index.get(original_indices[index])
+                if group is not None:
+                    group.unwrapped_indices.add(index)
+
+        root_tx = self.root_tx
+        if register_guards and root_tx is None:
+            raise AssertionError("root_tx must not be None")
+
+        def get_params_ref(
+            params: list[Any] | None,
+        ) -> Callable[[], list[Any] | None]:
+            try:
+                return weakref.ref(params)
+            except TypeError:
+                # Custom backends can still provide ordinary, non-weakrefable lists.
+                return lambda: params
+
+        gm_ref = weakref.ref(gm)
+        params_flat_ref = get_params_ref(tc.params_flat)
+        unwrapped_params_ref = get_params_ref(tc.params_flat_unwrap_subclasses)
+        for group in groups.values():
+            owners = group.owners
+            lifetime: torch.optim.Optimizer | _OptimizerTensorLifetime
+            if len(owners) == 1:
+                lifetime = owners[0]
+                prefix = f"__optimizer_{id(lifetime)}"
+            else:
+                lifetime = _OptimizerTensorLifetime()
+                prefix = "__optimizer_tensor_lifetime"
+                # Each owner retains the shared lifetime until it is destroyed.
+                for owner in owners:
+                    weakref.finalize(owner, [lifetime].clear)
+            if register_guards and root_tx is not None:
+                root_tx.store_global_weakref_by_id(prefix, lifetime)
+
+            def clear_static_tensor_refs(
+                names: set[str] = group.names,
+                flat_indices: set[int] = group.flat_indices,
+                unwrapped_indices: set[int] = group.unwrapped_indices,
+            ) -> None:
+                if (graph := gm_ref()) is not None:
+                    for name in names:
+                        graph._buffers.pop(name, None)
+                        graph._parameters.pop(name, None)
+                if (params_flat := params_flat_ref()) is not None:
+                    for index in flat_indices:
+                        if index < len(params_flat):
+                            params_flat[index] = None
+                if (unwrapped_params := unwrapped_params_ref()) is not None:
+                    for index in unwrapped_indices:
+                        if index < len(unwrapped_params):
+                            unwrapped_params[index] = None
+
+            weakref.finalize(lifetime, clear_static_tensor_refs)
 
     def add_graph_finalizer(
         self, register_finalizer: Callable[[fx.GraphModule], None]
