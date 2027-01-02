@@ -7,6 +7,7 @@
 #include <ATen/native/mps/Copy.h>
 #include <ATen/native/mps/OperationUtils.h>
 #include <ATen/native/mps/kernels/Copy.h>
+#include <ATen/ops/from_blob.h>
 #include <ATen/ops/imag.h>
 #include <ATen/ops/neg.h>
 #include <ATen/ops/real.h>
@@ -216,6 +217,58 @@ static std::pair<id<MTLBuffer>, NSUInteger> buffer_with_offset_from_tensor(const
   return {buffer, static_cast<NSUInteger>(uintptr_t(host) - uintptr_t(alignedPtr))};
 }
 
+static bool use_copy_from_mps_strided(const Tensor& dst, const Tensor& src, size_t span_nbytes) {
+  if (dst.dim() > static_cast<int64_t>(c10::metal::max_ndim) ||
+      reinterpret_cast<uintptr_t>(dst.const_data_ptr()) % dst.itemsize() != 0 ||
+      span_nbytes + 2 * PAGE_SIZE > [MPSDevice::getInstance()->device() maxBufferLength]) {
+    return false;
+  }
+  // Wrapping dst costs time per byte of span, so past ~4x its data size the temporaries win (tuned on M5)
+  if (span_nbytes > 4 * dst.nbytes()) {
+    return false;
+  }
+  // copy_neg negates before casting, turning a uint8 1 into 255, so skip this path when a neg flip needs a cast
+  if (dst.is_neg() != src.is_neg() && dst.dtype() != src.dtype()) {
+    return false;
+  }
+  // The GPU is slow at scattering single elements into host memory, so dst needs a stride-1 dim
+  for (const auto d : c10::irange(dst.dim())) {
+    if (dst.stride(d) == 1 && dst.size(d) > 1) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Has the GPU write src directly into the CPU tensor dst, which must be aligned to its element size.
+static void copy_from_mps_strided(const Tensor& dst, const Tensor& src, size_t span_nbytes, bool non_blocking) {
+  const auto itemsize = dst.itemsize();
+  MPSStream* stream = getCurrentMPSStream();
+
+  @autoreleasepool {
+    auto [host_buffer, host_offset] = buffer_with_offset_from_tensor(dst, span_nbytes, non_blocking);
+    auto dst_mps = at::for_blob(__builtin_bit_cast(void*, host_buffer), dst.sizes())
+                       .strides(dst.strides())
+                       .storage_offset(static_cast<int64_t>(host_offset / itemsize))
+                       .options(dst.options().device(src.device()))
+                       .target_device(src.device())
+                       .make_tensor();
+    dst_mps._set_conj(dst.is_conj());
+    dst_mps._set_neg(dst.is_neg());
+
+    uint64_t profile_id = getMPSProfiler().beginProfileCopy(
+        getMTLBufferStorage(src), host_buffer, src, dst, dst.nbytes(), stream, non_blocking, /*usesBlitter=*/false);
+    copy_cast_kernel_mps(dst_mps, src);
+    if (profile_id) {
+      getMPSProfiler().endProfileCopy(profile_id, SyncType::NONE, stream);
+    }
+
+    dispatch_sync_with_rethrow(stream->queue(), ^() {
+      stream->synchronize(non_blocking ? SyncType::COMMIT : SyncType::COMMIT_AND_WAIT);
+    });
+  }
+}
+
 static at::Tensor& copy_from_mps_(at::Tensor& dst_, const at::Tensor& src_, bool non_blocking) {
   MPSStream* stream = getCurrentMPSStream();
   Tensor dst = dst_;
@@ -225,16 +278,28 @@ static at::Tensor& copy_from_mps_(at::Tensor& dst_, const at::Tensor& src_, bool
   // sides must also map a contiguous storage segment. Views like x[::2] share
   // strides yet have holes, so a flat copy reads/writes the wrong bytes and
   // clobbers out-of-view storage (the CPU-to-MPS direction already guards
-  // this with is_dense_in_storage). Gather/scatter through contiguous
-  // temporaries in that case.
+  // this with is_dense_in_storage).
   // Bits must match too: the same-dtype path below is a raw blit that copies storage verbatim,
-  // so a conj/neg difference between the two sides has to be resolved by the gather instead.
+  // so a conj/neg difference between the two sides has to take a non-direct path instead.
+  // Non-direct copies run the strided kernel directly into dst_'s wrapped host memory when
+  // possible, and otherwise go through contiguous temporaries.
   const bool sameBits = src_.is_conj() == dst_.is_conj() && src_.is_neg() == dst_.is_neg();
   const bool direct_copy = dst_.strides() == src_.strides() && is_dense_in_storage(src_) && sameBits;
+
+  if (src_.dtype() != dst_.dtype()) {
+    // Metal can't store some dtypes (e.g. Double) and would silently skip the copy, so raise instead
+    scalarToMetalTypeString(dst_.scalar_type());
+  }
+
   if (!direct_copy) {
+    const size_t span_nbytes = compute_storage_numel_distance(dst_) * dst_.itemsize();
+    if (use_copy_from_mps_strided(dst_, src_, span_nbytes)) {
+      copy_from_mps_strided(dst_, src_, span_nbytes, non_blocking);
+      return dst_;
+    }
     dst = at::empty_like(dst_, LEGACY_CONTIGUOUS_MEMORY_FORMAT);
     // The host-side copy out of the temporary at the end reads it on the CPU right away, so the GPU
-    // must have finished writing it first. Like copy_to_mps_, only a direct copy may stay in flight.
+    // must have finished writing it first. Like copy_to_mps_, a copy through temporaries can't stay in flight.
     non_blocking = false;
   }
 
@@ -259,11 +324,6 @@ static at::Tensor& copy_from_mps_(at::Tensor& dst_, const at::Tensor& src_, bool
     NSUInteger blitSourceOffset = storage_byte_offset;
     bool needsBlit = true;
     if (src_.dtype() != dst.dtype()) {
-      // The castout kernel picks the store type from a runtime switch over the
-      // dtypes Metal can represent. A CPU destination can have any other dtype
-      // (Double, ComplexDouble, ...), for which the store would be silently
-      // skipped, so raise for those here.
-      scalarToMetalTypeString(dst.scalar_type());
       // Unified memory: cast straight from the MPS source into the CPU-wrapped
       // destination buffer at the requested offsets. This avoids the temporary
       // that used to alias the live source buffer and blitting from it (see
