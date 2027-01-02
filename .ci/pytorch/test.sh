@@ -2887,6 +2887,12 @@ if [[ "$BUILD_ENVIRONMENT" == *cuda13.5* && "$TEST_CONFIG" == 'default' ]]; then
   setup_cuda_compat_13_5
   export LD_LIBRARY_PATH="$CUDA_COMPAT_LIBRARY_PATH"
 fi
+# DO NOT LAND: every ASAN default shard runs only the whole test_linalg file, to
+# sample its crash at interpreter exit.
+if [[ "$BUILD_ENVIRONMENT" == *asan* && "$TEST_CONFIG" == "default" ]]; then
+  time python test/run_test.py --include test_linalg --verbose
+  exit 0
+fi
 if [[ "$TEST_CONFIG" == "default" && "${CPP_FAKETENSOR:-0}" == 1 ]]; then
   install_torchvision
   INCLUDE_CLAUSE="--compiler-tests" test_python_shard "${SHARD_NUMBER}"

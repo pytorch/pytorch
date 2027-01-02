@@ -1717,6 +1717,15 @@ static PyObject* pyobject_dispatch_vectorcall(
     return PyObject_Vectorcall(
         self->cpp_dispatch_fn, args, static_cast<size_t>(nargs), kwnames);
   }
+#ifndef PYTORCH_DISABLE_PER_OP_PROFILING
+  // EXPERIMENT: hand observed calls to the C++ entry point, as before #202587,
+  // to check whether pyobject_dispatch_recorded causes the ASAN test_linalg
+  // crash at interpreter exit.
+  if (at::hasCallbacksForScope(at::RecordScope::FUNCTION)) [[unlikely]] {
+    return PyObject_Vectorcall(
+        self->cpp_dispatch_fn, args, static_cast<size_t>(nargs), kwnames);
+  }
+#endif
   const auto& info = *self->schema_info;
   const auto num_args = static_cast<Py_ssize_t>(info.args.size());
   auto dispatch = [&](PyObject* const* all_args,
