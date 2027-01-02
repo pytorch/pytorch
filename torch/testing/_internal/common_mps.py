@@ -25,7 +25,6 @@ if torch.backends.mps.is_available():
         UNSUPPORTED_COMPLEX_OPS = {
             "cholesky_inverse",
             "float_power",
-            "geqrf",
             "linalg.inv",
             "linalg.inv_ex",
             "linalg.ldl_factor",
@@ -272,10 +271,6 @@ if torch.backends.mps.is_available():
 
         UNDEFINED_XFAILLIST: dict[str, list | None] = {
             # Top 60 operators
-            # PCA singular vectors are sign-ambiguous; the new Metal randn in
-            # #182386 shifted the sequence so seeded sample inputs land on
-            # different sign choices than CPU.
-            "pca_lowrank": [torch.float32],
             # logcumsumexp on complex inputs disagrees with CPU at branch
             # cuts (off by 2*pi); shifted RNG exposed a sample on the cut.
             "logcumsumexp": [torch.complex64],
@@ -511,9 +506,8 @@ if torch.backends.mps.is_available():
                 torch.float16,
                 torch.float32,
             ],
-            # PCA singular vectors are sign-ambiguous - same root cause as the
-            # forward leg above. RNG shift lands seeded samples on different
-            # sign choices.
+            # PCA singular vectors are sign-ambiguous, so the same gradient
+            # seed on CPU and MPS can give different input gradients.
             "pca_lowrank": [torch.float32],
             # CPU errors
             # 'bool' object is not iterable

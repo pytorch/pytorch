@@ -183,12 +183,13 @@ static Tensor& orgqr_stub_impl(Tensor& self, const Tensor& tau) {
   return self;
 }
 
-// Blocked QR over panels of up to simd_size columns. Panels with 33-1024 rows run geqrf_panel from
+// Blocked QR over panels of up to simd_size columns. Float32 panels with 33-1024 rows run geqrf_panel from
 // registers, others run the generic geqrf kernel.
 static void geqrf_kernel_mps(const Tensor& A, const Tensor& tau) {
   using namespace mps;
 
-  TORCH_CHECK(A.scalar_type() == kFloat, "geqrf: MPS currently supports float32 only");
+  TORCH_CHECK(A.scalar_type() == kFloat || A.scalar_type() == kComplexFloat,
+              "geqrf: MPS currently supports float32 and complex64 only");
 
   if (A.numel() == 0) {
     return;
@@ -224,7 +225,7 @@ static void geqrf_kernel_mps(const Tensor& A, const Tensor& tau) {
   // and a power of two rows per lane, instantiated for 8, 16 and 32.
   constexpr int64_t min_rows_per_thread = 8;
   constexpr int64_t max_rows_per_thread = 32;
-  auto use_panel = rows > simd_size && rows <= max_rows_per_thread * simd_size;
+  auto use_panel = A.scalar_type() == kFloat && rows > simd_size && rows <= max_rows_per_thread * simd_size;
   auto rows_per_thread = std::max<int64_t>(min_rows_per_thread, std::bit_ceil<uint64_t>(at::ceil_div(rows, simd_size)));
   auto pso = lib.getPipelineStateForFunc(use_panel ? fmt::format("geqrf_panel_{}", rows_per_thread)
                                                    : fmt::format("geqrf_{}", scalarToMetalTypeString(A)));

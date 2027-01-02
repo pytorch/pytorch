@@ -11685,6 +11685,23 @@ class TestConv3dChannelsLast3dMPS(NNTestCase):
 
 
 class TestLinalgMPS(TestCaseMPS):
+    @parametrize("pivot", [1j, 1e30 + 1e-20j])
+    def test_qr_complex_zero_tail(self, device, pivot):
+        # A real pivot needs no reflector, but an imaginary one still needs a phase change.
+        a = torch.tensor([[2, 1j], [0, pivot]], dtype=torch.complex64)
+        self.assertEqual(torch.geqrf(a.to(device)), torch.geqrf(a))
+        self.assertEqual(torch.linalg.qr(a.to(device)), torch.linalg.qr(a))
+
+    @parametrize("shape", [(3, 5), (35, 32), (35, 33), (2, 35, 33)])
+    def test_qr_complex(self, device, shape):
+        a = torch.randn(shape, dtype=torch.complex64, device=device)
+        q, r = torch.linalg.qr(a)
+        self.assertEqual(q @ r, a)
+        identity = torch.eye(q.size(-1), dtype=q.dtype, device=device)
+        self.assertEqual(q.mH @ q, identity.expand(*shape[:-2], -1, -1))
+        diagonal = r.diagonal(dim1=-2, dim2=-1)
+        self.assertEqual(diagonal.imag, torch.zeros_like(diagonal.imag), atol=0, rtol=0)
+
     @dtypes(torch.float32, torch.float16, torch.bfloat16)
     @parametrize("m,cols_per_core,nsimd,tile_cols,kernel_rows", [
         (2, 16, 16, 32, 2),
@@ -15300,6 +15317,17 @@ class TestConsistency(TestCaseMPS):
 
             if op.name in self.RANDOM_OP_NAMES:
                 self._assert_random_op_match(mps_out, cpu_out)
+                continue
+
+            if op.name == "pca_lowrank":
+                # Singular vectors can differ by a complex phase. The samples
+                # have rank at most q, so the factors should reconstruct the input.
+                U, S, V = mps_out
+                self.assertEqual(cpu_out[1], S, atol=atol, rtol=rtol)
+                A = mps_sample.input @ mps_sample.args[0].mT
+                if mps_sample.kwargs["center"]:
+                    A = A - A.mean(dim=-2, keepdim=True)
+                self.assertEqual((U * S.unsqueeze(-2)) @ V.mH, A, atol=1e-5, rtol=1e-5)
                 continue
 
             if op.name in ("linalg.svd", "svd"):
