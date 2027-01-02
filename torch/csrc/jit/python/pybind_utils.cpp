@@ -767,13 +767,33 @@ py::object toPyObject(IValue ivalue) {
       return py::cast(Module(obj));
     }
 
-    auto pyCu = get_python_cu();
     if (obj->name().starts_with("__torch__.torch.classes")) {
       return py::cast(Object(obj));
     }
-    const auto classType = pyCu->get_class(c10::QualifiedName(obj->name()));
-    AT_ASSERT(classType, c10::str(obj->name(), " is not found."));
-    auto pyClass = getScriptedClassOrError(obj->type());
+    // The object's own type carries its attributes, so a class loaded with a
+    // model converts without having been scripted in this process.
+    const auto& classType = obj->type();
+    auto pyClass =
+        py::module::import("torch.jit._state")
+            .attr("_get_python_class")(classType->name()->qualifiedName());
+    if (pyClass.is_none()) {
+      // No Python class is registered under this name: return a ScriptObject,
+      // whose attributes and methods come from the loaded model.
+      if (obj->is_weak_compilation_ref()) {
+        // A graph constant (e.g. in a frozen model) is shared across calls and
+        // does not keep its compilation unit alive: return a copy that does.
+        // The copy shares its slot values (e.g. tensors) with the constant, as
+        // the registered-class path below does.
+        auto copy = c10::ivalue::Object::create(
+            c10::StrongTypePtr(obj->compilation_unit(), classType),
+            obj->slots().size());
+        for (const auto slot : c10::irange(obj->slots().size())) {
+          copy->setSlot(slot, obj->getSlot(slot));
+        }
+        return py::cast(Object(std::move(copy)));
+      }
+      return py::cast(Object(obj));
+    }
     auto pyObj = pyClass.attr("__new__")(pyClass);
 
     const auto numAttrs = classType->numAttributes();
