@@ -167,7 +167,8 @@ def scan(
             each step (counter-loop mode).
 
     Keyword Args:
-        dim (int): the dimension to scan over, default 0.
+        dim (int): the dimension to scan over, default 0. For a negative
+            dimension, all tensor leaves of ``xs`` must have the same rank.
         reverse (bool): A boolean stating if the scan should be reversed with respect to ``dim``, default ``False``.
         length (int or None): Optional number of scan iterations, default ``None``.
             When ``xs`` has tensor leaves, ``length`` is optional; if given it must equal
@@ -256,12 +257,6 @@ def scan(
         if not isinstance(r, bool):
             raise RuntimeError("Reverse must be a bool, but got " + str(type(r)))
 
-        if l is not None and xs_has_tensors and lxs[0].shape[d] != l:
-            raise RuntimeError(
-                f"scan() length={l} does not match xs size along dim={d}: "
-                f"{lxs[0].shape[d]}"
-            )
-
         # Checks for init
         if len(linit) == 0:
             raise RuntimeError("scan() operator requires init leaves.")
@@ -273,15 +268,26 @@ def scan(
         for x in lxs:
             if not isinstance(x, torch.Tensor):
                 raise RuntimeError(f"All xs leaves must be a Tensor but got {x}")
+        # Resolve one axis for all leaves, as in associative_scan.
+        if d < 0 and any(x.ndim != lxs[0].ndim for x in lxs[1:]):
+            raise RuntimeError(
+                "All xs leaves must have the same number of dimensions when "
+                "dim is negative"
+            )
+        d = utils.canonicalize_dim(lxs[0].ndim, d)
         if any(x.ndim <= d for x in lxs):
             raise RuntimeError("All xs leaves must have at least 'dim + 1' dimensions")
+        if l is not None and xs_has_tensors and lxs[0].shape[d] != l:
+            raise RuntimeError(
+                f"scan() length={l} does not match xs size along dim={d}: "
+                f"{lxs[0].shape[d]}"
+            )
         if any(x.shape[d] != lxs[0].shape[d] for x in lxs[1:]):
             raise RuntimeError("All xs leaves must have the same scan dimension size")
 
-    ndim = leaves_xs_orig[0].ndim
-    dim = utils.canonicalize_dim(ndim, dim)
+        return d
 
-    _validate_input(combine_fn, leaves_xs_orig, leaves_init, dim, reverse, length)
+    dim = _validate_input(combine_fn, leaves_xs_orig, leaves_init, dim, reverse, length)
 
     # Move scan dim to 0 and always perform scan on dim 0
     leaves_xs = []
