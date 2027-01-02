@@ -4,6 +4,7 @@ set(C10_XPU_ALL_TEST_FILES
     impl/XPUAllocatorIPCTest.cpp
     impl/XPUAllocatorTraceTrackerTest.cpp
     impl/XPUCachingAllocatorTest.cpp
+    impl/XPUDeviceAssertionTest.cpp
     impl/XPUDeviceTest.cpp
     impl/XPUEventTest.cpp
     impl/XPUExceptionTest.cpp

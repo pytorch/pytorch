@@ -17,6 +17,7 @@ configure_file(
 set(C10_XPU_SRCS
     PeerToPeerAccess.cpp
     XPUCachingAllocator.cpp
+    XPUDeviceAssertionHost.cpp
     XPUFunctions.cpp
     XPUStream.cpp
     impl/XPUGuardImpl.cpp
@@ -24,6 +25,8 @@ set(C10_XPU_SRCS
 set(C10_XPU_HEADERS
     PeerToPeerAccess.h
     XPUCachingAllocator.h
+    XPUDeviceAssertion.h
+    XPUDeviceAssertionHost.h
     XPUDeviceProp.h
     XPUException.h
     XPUEvent.h
