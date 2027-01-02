@@ -35,6 +35,7 @@
 #include <c10/core/impl/PythonDispatcherTLS.h>
 #include <c10/util/AbortHandler.h>
 #include <c10/util/Backtrace.h>
+#include <c10/util/FloatRounding.h>
 #include <c10/util/Logging.h>
 #include <c10/util/env.h>
 #include <c10/util/irange.h>
@@ -2800,6 +2801,44 @@ PyObject* initModule() {
     auto* type = reinterpret_cast<PyTypeObject*>(cls.ptr());
     return !py::detail::all_type_info(type).empty();
   });
+
+  // Largest value of a float16/bfloat16 dtype that is <= x converted to float,
+  // or None for other dtypes or an x outside the float range. Decompositions
+  // use it to compare against a threshold the way the eager kernels do. An int
+  // is converted to float once, as at::Scalar::to<float>() does.
+  const auto floor_float_to_dtype =
+      [](float t, at::ScalarType dtype) -> std::optional<double> {
+    switch (dtype) {
+      case at::kHalf:
+        return static_cast<float>(c10::convert_with_rounding<at::Half>(
+            t, c10::FloatRoundingMode::TowardNegative));
+      case at::kBFloat16:
+        return static_cast<float>(c10::convert_with_rounding<at::BFloat16>(
+            t, c10::FloatRoundingMode::TowardNegative));
+      default:
+        return std::nullopt;
+    }
+  };
+  py_module.def(
+      "_floor_to_dtype",
+      [floor_float_to_dtype](int64_t x, at::ScalarType dtype) {
+        return floor_float_to_dtype(static_cast<float>(x), dtype);
+      });
+  py_module.def(
+      "_floor_to_dtype",
+      [floor_float_to_dtype](uint64_t x, at::ScalarType dtype) {
+        return floor_float_to_dtype(static_cast<float>(x), dtype);
+      });
+  py_module.def(
+      "_floor_to_dtype",
+      [floor_float_to_dtype](
+          double x, at::ScalarType dtype) -> std::optional<double> {
+        const auto t = static_cast<float>(x);
+        if (std::isfinite(x) && !std::isfinite(t)) {
+          return std::nullopt;
+        }
+        return floor_float_to_dtype(t, dtype);
+      });
 
   // Serialized access to the process environment. Prefer these over Python's
   // os.environ/os.getenv when torch is loaded: they share c10's env mutex, so

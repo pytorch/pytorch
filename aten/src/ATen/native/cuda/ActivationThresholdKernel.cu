@@ -2,6 +2,7 @@
 #define _USE_MATH_DEFINES
 
 #include <ATen/native/Activation.h>
+#include <ATen/native/ThresholdToDtype.h>
 
 #include <cmath>
 
@@ -37,11 +38,13 @@ static void threshold_kernel_cuda(
   AT_DISPATCH_ALL_TYPES_AND2(
       at::ScalarType::Half,
       at::ScalarType::BFloat16,
-      iter.dtype(),
+      iter.common_dtype(),
       "threshold_cuda",
       [&] {
         threshold_kernel_impl<scalar_t>(
-            iter, threshold.to<scalar_t>(), value.to<scalar_t>());
+            iter,
+            threshold_to_dtype<scalar_t>(threshold),
+            value.to<scalar_t>());
       });
 }
 

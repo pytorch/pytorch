@@ -239,7 +239,25 @@ def hardswish_backward(grad_output: Tensor, self: Tensor) -> Tensor:
 @register_decomposition(aten.threshold_backward)
 @out_wrapper("grad_input")
 def threshold_backward(grad_output: Tensor, self: Tensor, threshold: float):
-    return torch.where(self <= threshold, 0, grad_output)
+    # Eager compares bf16/fp16 self in fp32. Flooring the threshold to the
+    # dtype gives the same result without upcasting self.
+    computation_dtype, result_dtype = utils.elementwise_dtypes(
+        grad_output,
+        self,
+        type_promotion_kind=utils.ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
+    )
+    self = self.to(result_dtype)
+    if computation_dtype != result_dtype:
+        floored = (
+            torch._C._floor_to_dtype(threshold, result_dtype)
+            if type(threshold) in (int, float)
+            else None
+        )
+        if floored is not None:
+            threshold = floored
+        else:
+            self = self.to(computation_dtype)
+    return torch.where(self <= threshold, 0, grad_output.to(result_dtype))
 
 
 @register_decomposition(aten.softshrink_backward)

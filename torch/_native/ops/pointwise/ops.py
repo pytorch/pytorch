@@ -222,10 +222,10 @@ def _hardsigmoid(x: StorageScalar) -> ComputeScalar:
 
 @cute.jit
 def _threshold(
-    x: StorageScalar, threshold: StorageScalar, value: StorageScalar
+    x: StorageScalar, threshold: ComputeScalar, value: StorageScalar
 ) -> ComputeScalar:
     x = _opmath(x)
-    threshold, value = _opmath(threshold), _opmath(value)
+    value = _opmath(value)
     return value if x <= threshold else x
 
 

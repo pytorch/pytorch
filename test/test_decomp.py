@@ -1833,6 +1833,120 @@ class DecompOneOffTests(TestCase):
         res = torch._decomp.decompositions.threshold_backward(grad, input_tensor, 1)
         self.assertEqual(ref.dtype, res.dtype)
 
+        grad = torch.randn(4, device=device, dtype=torch.bfloat16)
+        input_tensor = torch.randn(4, device=device)
+        ref = torch.ops.aten.threshold_backward(grad, input_tensor, 0.3)
+        res = torch._decomp.decompositions.threshold_backward(grad, input_tensor, 0.3)
+        self.assertEqual(ref.dtype, res.dtype)
+
+    @onlyNativeDeviceTypes
+    @skipIfCrossRef
+    def test_threshold_backward_comparison_dtype(self, device):
+        threshold_backward = torch._decomp.decompositions.threshold_backward
+
+        # The reference is CPU eager: XPU eager still compares against the
+        # rounded threshold (https://github.com/intel/torch-xpu-ops/issues/6913).
+        def ref_threshold_backward(grad, input_tensor, threshold):
+            return torch.ops.aten.threshold_backward(
+                grad.cpu(), input_tensor.cpu(), threshold
+            )
+
+        # Eager compares in the common dtype (float64 here), where fp32(0.3) > 0.3.
+        grad = torch.ones(2, device=device, dtype=torch.float64)
+        input_tensor = torch.tensor([0.3, 0.25], device=device, dtype=torch.float32)
+        ref = ref_threshold_backward(grad, input_tensor, 0.3)
+        res = threshold_backward(grad, input_tensor, 0.3)
+        self.assertEqual(ref, res.cpu(), atol=0, rtol=0)
+
+        # bf16 rounds 0.3 up to 0.30078125, so bf16(0.3) == 0.30078125 > 0.3.
+        grad = torch.ones(2, device=device, dtype=torch.bfloat16)
+        input_tensor = torch.tensor([0.3, 0.25], device=device, dtype=torch.bfloat16)
+        for threshold in (0.3, 0.30078125, 0):
+            ref = ref_threshold_backward(grad, input_tensor, threshold)
+            res = threshold_backward(grad, input_tensor, threshold)
+            self.assertEqual(ref, res.cpu(), atol=0, rtol=0)
+
+        # Thresholds outside the fp16 range: CPU eager compares in fp32, so
+        # 65504 <= 1e5 and -65504 > -1e5.
+        grad = torch.ones(4, device=device, dtype=torch.float16)
+        input_tensor = torch.tensor(
+            [65504.0, float("inf"), -65504.0, float("-inf")],
+            device=device,
+            dtype=torch.float16,
+        )
+        for threshold in (1e5, 100000, -1e5, -100000):
+            ref = ref_threshold_backward(grad, input_tensor, threshold)
+            res = threshold_backward(grad, input_tensor, threshold)
+            self.assertEqual(ref, res.cpu(), atol=0, rtol=0, msg=f"{threshold}")
+
+        # Eager converts an int threshold to float once: 2**60 - 2**35 - 1
+        # becomes 2**60 - 2**36 < 2**60, but through double it ties up to 2**60.
+        grad = torch.ones(1, device=device, dtype=torch.bfloat16)
+        input_tensor = torch.tensor([2.0**60], device=device, dtype=torch.bfloat16)
+        threshold = 2**60 - 2**35 - 1
+        ref = ref_threshold_backward(grad, input_tensor, threshold)
+        res = threshold_backward(grad, input_tensor, threshold)
+        self.assertEqual(ref, res.cpu(), atol=0, rtol=0)
+
+        # A concrete threshold is floored to bf16/fp16, so self is not upcast.
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        for dtype, threshold in (
+            (torch.bfloat16, 0),
+            (torch.bfloat16, 0.3),
+            (torch.float16, 0.3),
+            (torch.float16, 1e5),
+            (torch.float16, 100000),
+        ):
+            x = torch.randn(4, device=device, dtype=dtype)
+            gm = make_fx(lambda g, s: threshold_backward(g, s, threshold))(x, x)
+            self.assertNotIn(
+                torch.ops.aten._to_copy.default,
+                [n.target for n in gm.graph.nodes],
+                msg=f"{dtype} threshold={threshold}",
+            )
+
+    @onlyCPU
+    def test_floor_to_dtype(self, device):
+        # float(x) <= t must match x <= floor(t) for every bf16/fp16 x.
+        for dtype in (torch.float16, torch.bfloat16):
+            x = torch.arange(-(2**15), 2**15, dtype=torch.int32).to(torch.int16)
+            x = x.view(dtype)
+            x32 = x.float()
+            for t in (
+                0.0,
+                -0.0,
+                0.3,
+                -0.3,
+                1e-10,
+                -1e-10,
+                1e-40,
+                -1e-40,
+                1e5,
+                -1e5,
+                3.4e38,
+                -3.4e38,
+                float("inf"),
+                float("-inf"),
+                float("nan"),
+            ):
+                t32 = torch.tensor(t, dtype=torch.float32).item()
+                floored = torch._C._floor_to_dtype(t, dtype)
+                self.assertEqual(
+                    torch.tensor(floored, dtype=dtype).item(), floored, atol=0, rtol=0
+                )
+                self.assertEqual(x <= floored, x32 <= t32, msg=f"{dtype} {t}")
+        # An int is converted to float once: 2**60 - 2**35 - 1 becomes
+        # 2**60 - 2**36, but through double it would tie up to 2**60.
+        self.assertLess(
+            torch._C._floor_to_dtype(2**60 - 2**35 - 1, torch.bfloat16), 2.0**60
+        )
+        self.assertLess(
+            torch._C._floor_to_dtype(2**64 - 2**39 - 1, torch.bfloat16), 2.0**64
+        )
+        self.assertIsNone(torch._C._floor_to_dtype(0.3, torch.float32))
+        self.assertIsNone(torch._C._floor_to_dtype(1e300, torch.float16))
+
     @onlyNativeDeviceTypes
     @skipIfCrossRef
     def test_weight_norm_interface(self, device):
