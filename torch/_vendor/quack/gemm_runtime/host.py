@@ -222,7 +222,12 @@ def _compile_gemm_epi(
         m if varlen_m else None,
         has_cu_tiles_m=varlen_m and _has_m_fold_sink(ops, epi_keys),
     )
-    mSFA = make_fake_sf_tensor(sf_dtype, l if sf_batched else None) if sf_dtype else None
+    # varlen_m SFA is one M-padded buffer with a static batch dim of 1.
+    mSFA = (
+        make_fake_sf_tensor(sf_dtype, 1 if varlen_m else (l if sf_batched else None))
+        if sf_dtype
+        else None
+    )
     mSFB = make_fake_sf_tensor(sf_dtype, l if sf_batched else None) if sf_dtype else None
     post_init = None
     if post_init_attrs:

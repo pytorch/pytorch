@@ -9472,10 +9472,58 @@ def meta_scaled_grouped_mm_v2(
 ):
     r"""Infer output shape without requiring concrete dimensions.
 
-    This Python meta overrides the C++ validator under FakeTensor and compile.
-    It checks recipe-specific output dtype and offset contiguity; bias, offset dtype/rank, and
-    dimension alignment are validated by the eager C++ path at execution.
+    This Python meta overrides the C++ validator under FakeTensor and compile, so
+    it mirrors ``validate_scaled_grouped_mm_v2_inputs`` with symbolic-friendly
+    checks. Per-recipe scale shapes are validated by the eager kernel.
     """
+    torch._check_value(mat_a.dim() in (2, 3), lambda: "mat_a has to be 2 or 3d")
+    torch._check_value(mat_b.dim() in (2, 3), lambda: "mat_b has to be 2 or 3d")
+    a_is_2d, b_is_2d = mat_a.dim() == 2, mat_b.dim() == 2
+    if not (a_is_2d and b_is_2d):
+        if contraction_dim:
+            torch._check_value(
+                len(contraction_dim) == 2,
+                lambda: "contraction_dim must have exactly 2 elements",
+            )
+            dim_a, dim_b = contraction_dim
+            torch._check_value(
+                mat_a.size(dim_a) == mat_b.size(dim_b),
+                lambda: f"Contraction dimensions ({dim_a},{dim_b}) of mat_a and mat_b "
+                f"must match, got: {mat_a.size(dim_a)} and {mat_b.size(dim_b)}",
+            )
+            torch._check_value(
+                dim_a == -1 and dim_b == -2,
+                lambda: "Currently contraction dims must be (-1, -2) only",
+            )
+        else:
+            torch._check_value(
+                mat_a.size(-1) == mat_b.size(-2),
+                lambda: "contraction dimension of mat_a and mat_b must match",
+            )
+    torch._check_value(
+        mat_a.size(-1) % 16 == 0,
+        lambda: "Expected trailing dimension of mat_a to be divisible by 16 "
+        f"but got mat1 shape: ({mat_a.shape}).",
+    )
+    for size in mat_b.shape[-2:]:
+        torch._check_value(
+            size % 16 == 0,
+            lambda: "Expected mat_b shape to be divisible by 16 "
+            f"but got mat_b shape: ({mat_b.shape}).",
+        )
+    torch._check_value(bias is None, lambda: "Bias not supported yet")
+    torch._check_value(
+        (offs is not None) == (a_is_2d or b_is_2d),
+        lambda: "Have to provide offsets if there is a 2d matrix",
+    )
+    if offs is not None:
+        torch._check_value(offs.dim() == 1, lambda: "offs has to be 1D")
+        torch._check_value(
+            offs.dtype == torch.int32, lambda: "Offsets have to be int32"
+        )
+        torch._check_value(
+            offs.is_contiguous(), lambda: "Offsets have to be contiguous"
+        )
     _out_dtype = out_dtype or torch.bfloat16
     torch._check_value(
         _out_dtype in (torch.bfloat16, torch.float16, torch.float32),
@@ -9523,10 +9571,6 @@ def meta_scaled_grouped_mm_v2(
     if rowwise:
         message = "Rowwise grouped GEMM requires BFloat16 output"
     torch._check_value(not bf16_only or _out_dtype == torch.bfloat16, lambda: message)
-    if offs is not None:
-        torch._check_value(
-            offs.is_contiguous(), lambda: "Offsets have to be contiguous"
-        )
     return _create_grouped_mm_output_tensor(mat_a, mat_b, offs, _out_dtype)
 
 

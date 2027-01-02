@@ -940,6 +940,54 @@ class TestFP8MatmulGeneric(TestCase):
             if groups == 1:
                 self.assertEqual(result.shape, (1, 16, 16))
 
+    @parametrize(
+        "case,message",
+        [
+            ("valid", None),
+            ("k_mismatch", "contraction dimension of mat_a and mat_b must match"),
+            ("k_unaligned", "trailing dimension of mat_a to be divisible by 16"),
+            ("n_unaligned", "mat_b shape to be divisible by 16"),
+            ("contraction_dim_extents", r"Contraction dimensions \(0,1\) .* must match"),
+            # Equal extents, so both paths reach the supported-pair check.
+            ("contraction_dim_pair", r"must be \(-1, -2\) only"),
+            ("bias", "Bias not supported yet"),
+            ("no_offs", "Have to provide offsets"),
+            ("offs_2d", "offs has to be 1D"),
+            ("offs_int64", "Offsets have to be int32"),
+        ],
+    )
+    def test_scaled_grouped_mm_v2_input_checks_fake(self, case, message):
+        # The Python meta replaces the C++ validator under FakeTensor, so
+        # compiled callers see the same input errors as eager.
+        with FakeTensorMode():
+            k, n = 40 if case == "k_unaligned" else 64, 24 if case == "n_unaligned" else 32
+            a = torch.empty(32, k, dtype=torch.float8_e4m3fn)
+            b = torch.empty(2, n, 48 if case == "k_mismatch" else k, dtype=torch.float8_e4m3fn).mT
+            scale = torch.ones(1)
+            offs = torch.tensor([16, 32], dtype=torch.int32)
+            kwargs = {"offs": offs, "bias": None, "contraction_dim": []}
+            match case:
+                case "contraction_dim_extents":
+                    kwargs["contraction_dim"] = [0, 1]
+                case "contraction_dim_pair":
+                    kwargs["contraction_dim"] = [0, -1]
+                case "bias":
+                    kwargs["bias"] = torch.empty(n, dtype=torch.bfloat16)
+                case "no_offs":
+                    kwargs["offs"] = None
+                case "offs_2d":
+                    kwargs["offs"] = offs[None]
+                case "offs_int64":
+                    kwargs["offs"] = offs.long()
+            tensorwise = [ScalingType.TensorWise.value]
+            context = contextlib.nullcontext() if message is None else self.assertRaisesRegex(ValueError, message)
+            with context:
+                result = torch._scaled_grouped_mm_v2(
+                    a, b, [scale], tensorwise, [], [scale], tensorwise, [], **kwargs
+                )
+            if message is None:
+                self.assertEqual(result.shape, (32, n))
+
 
 
 class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
