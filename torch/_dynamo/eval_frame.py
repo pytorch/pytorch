@@ -2391,6 +2391,62 @@ class _ExportCapture:
         return self.graph_captured_result
 
 
+def _trace_for_export(
+    f: Callable[..., Any],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    backend: Callable[..., Any],
+    guard_export_fn: Callable[[_guards.GuardsSet], None],
+    *,
+    constraints: list[Constraint] | None,
+    dyn_spec: ShapesSpec | ParamsSpec | None,
+    tracing_mode: str,
+    specialize_float: bool,
+    assume_static_by_default: bool,
+    prefer_deferred_runtime_asserts_over_guards: bool,
+) -> tuple[Any, ConstraintViolationError | None]:
+    """Runs f once under Dynamo with export's config; returns its result and the ConstraintViolationError that tracing raised, if any."""
+    remove_from_cache(f)
+    result_traced = None
+    constraint_violation_error = None
+    if tracing_mode != "symbolic":
+        assume_static_by_default = True
+    with (
+        config.patch(
+            specialize_int=True,
+            specialize_float=specialize_float,
+            assume_static_by_default=assume_static_by_default,
+            automatic_dynamic_shapes=False,
+            capture_dynamic_output_shape_ops=True,
+            capture_scalar_outputs=True,
+            constant_fold_autograd_profiler_enabled=True,
+            prefer_deferred_runtime_asserts_over_guards=prefer_deferred_runtime_asserts_over_guards,
+            # install_free_tensors ensures that params and buffers are still
+            # added as graph attributes, and makes Dynamo emits graphs that
+            # follow export pytree-able input requirements
+            install_free_tensors=config.install_free_tensors_for_export,
+        ),
+        _compiling_state_context(),
+    ):
+        opt_f = optimize_assert(
+            backend,
+            hooks=Hooks(
+                guard_export_fn=guard_export_fn,
+                guard_fail_fn=None,
+            ),
+            export=True,
+            export_constraints=constraints,
+            dynamic_shapes=dyn_spec,
+        )(f)
+        # TODO(voz): We may have instances of `f` that mutate inputs, we should track sideeffects and reject.
+        try:
+            result_traced = opt_f(*args, **kwargs)
+        except ConstraintViolationError as e:
+            constraint_violation_error = e
+    remove_from_cache(f)
+    return result_traced, constraint_violation_error
+
+
 def _solve_export_dim_constraints(
     fake_mode: FakeTensorMode | CppFakeTensorMode | None,
     call_to_inspect: Callable[..., Any],
@@ -2626,8 +2682,6 @@ def export(
 
     # Deal with "local variable referenced before assignment"
     _f = f
-    _specialize_float = specialize_float
-    _assume_static_by_default = assume_static_by_default
     _constraints = constraints
 
     def inner(*args: Any, **kwargs: Any) -> ExportResult:
@@ -2638,8 +2692,6 @@ def export(
             constraints = _constraints
 
         f = _f
-        specialize_float = _specialize_float
-        assume_static_by_default = _assume_static_by_default
         check_if_dynamo_supported()
         torch._C._log_api_usage_once("torch._dynamo.export")
         if decomposition_table is not None:
@@ -2656,7 +2708,6 @@ def export(
         call_to_inspect = f.forward if isinstance(f, torch.nn.Module) else f
         original_signature = inspect.signature(call_to_inspect)  # type: ignore[arg-type]
         capture = _ExportCapture()
-        result_traced = None
 
         def guard_export_print(guards: _guards.GuardsSet) -> None:
             capture.record_guards(guards)
@@ -2675,43 +2726,19 @@ def export(
         # optimize_assert since user program may mutate the inputs.
         flat_args, in_spec = pytree.tree_flatten((args, kwargs))
 
-        remove_from_cache(f)
-        constraint_violation_error = None
-        if tracing_mode != "symbolic":
-            assume_static_by_default = True
-        with (
-            config.patch(
-                specialize_int=True,
-                specialize_float=specialize_float,
-                assume_static_by_default=assume_static_by_default,
-                automatic_dynamic_shapes=False,
-                capture_dynamic_output_shape_ops=True,
-                capture_scalar_outputs=True,
-                constant_fold_autograd_profiler_enabled=True,
-                prefer_deferred_runtime_asserts_over_guards=prefer_deferred_runtime_asserts_over_guards,
-                # install_free_tensors ensures that params and buffers are still
-                # added as graph attributes, and makes Dynamo emits graphs that
-                # follow export pytree-able input requirements
-                install_free_tensors=config.install_free_tensors_for_export,
-            ),
-            _compiling_state_context(),
-        ):
-            opt_f = optimize_assert(
-                dynamo_normalization_capturing_compiler,
-                hooks=Hooks(
-                    guard_export_fn=guard_export_print,
-                    guard_fail_fn=None,
-                ),
-                export=True,
-                export_constraints=constraints,
-                dynamic_shapes=dyn_spec,
-            )(f)
-            # TODO(voz): We may have instances of `f` that mutate inputs, we should track sideeffects and reject.
-            try:
-                result_traced = opt_f(*args, **kwargs)
-            except ConstraintViolationError as e:
-                constraint_violation_error = e
-        remove_from_cache(f)
+        result_traced, constraint_violation_error = _trace_for_export(
+            f,
+            args,
+            kwargs,
+            dynamo_normalization_capturing_compiler,
+            guard_export_print,
+            constraints=constraints,
+            dyn_spec=dyn_spec,
+            tracing_mode=tracing_mode,
+            specialize_float=specialize_float,
+            assume_static_by_default=assume_static_by_default,
+            prefer_deferred_runtime_asserts_over_guards=prefer_deferred_runtime_asserts_over_guards,
+        )
         graph = capture.graph
         out_guards = capture.out_guards
         fake_mode = capture.fake_mode
