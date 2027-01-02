@@ -41,16 +41,16 @@ from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import run_and_get_code, run_and_get_cpp_code
 from torch._inductor.virtualized import V
 from torch.autograd import _disable_profiler, _enable_profiler, _prepare_profiler
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
     IS_MACOS,
     parametrize,
 )
 from torch.testing._internal.inductor_utils import GPU_TYPE
-from torch.testing._internal.triton_utils import (
-    requires_cuda_and_triton,
-    requires_gpu_and_triton,
-)
+from torch.testing._internal.triton_utils import requires_gpu_and_triton
+from torch.utils._triton import has_triton_for_device
 
 
 try:
@@ -618,166 +618,82 @@ class StructuredTracePayloadFormatter(logging.Formatter):
         return record.payload.strip()
 
 
-class TestProvenanceTracingStackTraces(TestCase):
-    @contextlib.contextmanager
-    def _setup_provenance_capture(self):
-        """Helper to turn on and capture the 'inductor_tlparse_runtime' structured trace."""
-        payload_buffer = io.StringIO()
-        payload_handler = logging.StreamHandler(payload_buffer)
-        payload_handler.setLevel(logging.DEBUG)
-        payload_handler.setFormatter(StructuredTracePayloadFormatter())
-        payload_handler.addFilter(ProvenanceArtifactFilter())
-        trace_log.addHandler(payload_handler)
-        try:
-            yield payload_buffer
-        finally:
-            trace_log.removeHandler(payload_handler)
+@contextlib.contextmanager
+def _setup_provenance_capture():
+    """Helper to turn on and capture the 'inductor_tlparse_runtime' structured trace."""
+    payload_buffer = io.StringIO()
+    payload_handler = logging.StreamHandler(payload_buffer)
+    payload_handler.setLevel(logging.DEBUG)
+    payload_handler.setFormatter(StructuredTracePayloadFormatter())
+    payload_handler.addFilter(ProvenanceArtifactFilter())
+    trace_log.addHandler(payload_handler)
+    try:
+        yield payload_buffer
+    finally:
+        trace_log.removeHandler(payload_handler)
 
-    def extract_code_line(self, s):
-        # Extract the source code line from a stack trace entry.
-        # Filter out empty lines, "File ..." lines, and caret annotation
-        # lines (e.g. "~~^~~~~~") added in Python 3.13+.
-        lines = s.split("\n")
-        for line in reversed(lines):
-            stripped = line.strip()
-            if not stripped:
-                continue
-            if stripped.startswith("File "):
-                continue
-            if all(c in " ~^" for c in stripped):
-                continue
-            return stripped
-        return lines[-2].strip()
 
-    @torch._inductor.config.patch({"trace.provenance_tracking_level": 2})
-    def test_tlparse_kernel_stack_traces_cpu(self):
-        model = Model4()
-        example_inputs = (
-            torch.randn(8, 10),
-            torch.randn(10, 20),
-            torch.randn(20, 30),
-            torch.randn(10, 30),
-        )
+def extract_code_line(s):
+    # Extract the source code line from a stack trace entry.
+    # Filter out empty lines, "File ..." lines, and caret annotation
+    # lines (e.g. "~~^~~~~~") added in Python 3.13+.
+    lines = s.split("\n")
+    for line in reversed(lines):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("File "):
+            continue
+        if all(c in " ~^" for c in stripped):
+            continue
+        return stripped
+    return lines[-2].strip()
 
-        expected = {
-            "cpp_fused_mul_0:2": [
-                "d = a * 3.14",
-            ],
-            "cpp_fused_gelu_relu_sigmoid_threshold_backward_1:4": [
-                "z = torch.nn.functional.gelu(y)",
-                "x = self.relu(x)",
-                "x = self.sigmoid(x)",
-            ],
-            "extern_kernels.addmm:1": [
-                "x = self.fc1(x)",
-            ],
-            "extern_kernels.addmm:3": [
-                "y = torch.addmm(c, d, b)",
-            ],
-        }
 
-        compiled = torch.compile(model)
-        for _ in range(2):
-            torch._dynamo.reset()
-            reset_inductor_kernel_provenance_debug_handle()
-            with self._setup_provenance_capture() as payload_buffer:
-                compiled = torch.compile(model)
-                compiled(*example_inputs)
-                payload_content = payload_buffer.getvalue().strip()
-                data = json.loads(payload_content)
-                self.assertEqual(set(data.keys()), set(expected.keys()))
-                for key, expected_lines in expected.items():
-                    actual_lines = [self.extract_code_line(s) for s in data[key]]
-                    self.assertEqual(
-                        sorted(actual_lines),
-                        sorted(expected_lines),
-                        lambda msg: f"{msg}\nMismatch for key: {key}",
-                    )
+def _aoti_compile_and_load(test_case, model, inputs, temp_dir):
+    ep = torch.export.export(model, inputs, strict=False)
+    pt2_file = os.path.join(temp_dir, "model.pt2")
+    torch._inductor.aoti_compile_and_package(ep, package_path=pt2_file)
+    with zipfile.ZipFile(pt2_file) as zip_ref:
+        names = [
+            n for n in zip_ref.namelist() if n.endswith("/kernel_information.json")
+        ]
+        test_case.assertEqual(len(names), 1, "expected one kernel_information.json")
+        kernel_info = json.loads(zip_ref.read(names[0]))
+        (cpp,) = [n for n in zip_ref.namelist() if n.endswith(".wrapper.cpp")]
+        wrapper_src = zip_ref.read(cpp).decode()
+    return torch._inductor.aoti_load_package(pt2_file), kernel_info, wrapper_src
 
-    @torch._inductor.config.patch(
-        {
-            "trace.provenance_tracking_level": 2,
-            "trace.provenance_profiler_markers": True,
-        }
+
+def _call_site_records(test_case, prof):
+    records = sorted(
+        (e for e in prof.events() if e.name.startswith("inductor_provenance:")),
+        key=lambda e: e.time_range.start,
     )
-    def test_provenance_profiler_markers_cpu(self):
-        model = Model4()
-        example_inputs = (
-            torch.randn(8, 10),
-            torch.randn(10, 20),
-            torch.randn(20, 30),
-            torch.randn(10, 30),
-        )
-        torch._dynamo.reset()
-        reset_inductor_kernel_provenance_debug_handle()
-        with self._setup_provenance_capture() as payload_buffer:
-            compiled = torch.compile(model)
-            _, (code,) = run_and_get_code(compiled, *example_inputs)
-            handles = set(json.loads(payload_buffer.getvalue().strip()))
+    (wrapper,) = [e for e in prof.events() if e.name == "inductor_wrapper_call"]
+    # Each record ends before the next starts, and the last inside the wrapper call.
+    next_starts = [e.time_range.start for e in records[1:]]
+    for e, bound in zip(records, next_starts + [wrapper.time_range.end]):
+        test_case.assertLessEqual(e.time_range.end, bound, e.name)
+    return records
 
-        FileCheck().check("[Provenance debug handles] cpp_fused_mul_0:2").check_next(
-            "with torch._C._profiler._RecordFunctionFast('inductor_provenance:cpp_fused_mul_0:2'): pass"
-        ).run(code)
 
-        with torch.profiler.profile() as prof:
-            compiled(*example_inputs)
-        prefix = "inductor_provenance:"
-        markers = {
-            e.name.removeprefix(prefix)
-            for e in prof.events()
-            if e.name.startswith(prefix)
-        }
-        self.assertEqual(markers, handles)
+class TestProvenanceTracingStackTracesDevice(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
 
-    @unittest.skipIf(not torch.autograd.kineto_available(), "Kineto is required")
-    @torch._inductor.config.patch(
-        {
-            "trace.provenance_tracking_level": 2,
-            "trace.provenance_profiler_markers": True,
-        }
-    )
-    def test_provenance_profiler_markers_without_python_profiler_cpu(self):
-        model = Model4()
-        example_inputs = (
-            torch.randn(8, 10),
-            torch.randn(10, 20),
-            torch.randn(20, 30),
-            torch.randn(10, 30),
-        )
-        torch._dynamo.reset()
-        reset_inductor_kernel_provenance_debug_handle()
-        with self._setup_provenance_capture() as payload_buffer:
-            compiled = torch.compile(model)
-            compiled(*example_inputs)
-            handles = set(json.loads(payload_buffer.getvalue().strip()))
+    def setUp(self):
+        device = self.get_primary_device()
+        if not has_triton_for_device(device):
+            self.skipTest(f"requires Triton on {device}")
+        super().setUp()
 
-        # Like an on-demand (Kineto daemon) session: enable the native profiler
-        # with global callbacks and no Python profiler context, so the Python
-        # profiler flag stays False.
-        profiler_config = ProfilerConfig(
-            ProfilerState.KINETO,
-            False,
-            False,
-            False,
-            False,
-            False,
-            _ExperimentalConfig(profile_all_threads=True),
-        )
-        activities = {ProfilerActivity.CPU}
-        _prepare_profiler(profiler_config, activities)
-        _enable_profiler(profiler_config, activities)
-        try:
-            self.assertFalse(torch.autograd.profiler._is_profiler_enabled)
-            compiled(*example_inputs)
-        finally:
-            names = [e.name() for e in _disable_profiler().events()]
+    def _profiler_activity(self, device):
+        activity = getattr(ProfilerActivity, torch.device(device).type.upper(), None)
+        if activity is None or activity not in torch.profiler.supported_activities():
+            self.skipTest(f"profiler activity is not available for {device}")
+        return activity
 
-        prefix = "inductor_provenance:"
-        markers = {n.removeprefix(prefix) for n in names if n.startswith(prefix)}
-        self.assertEqual(markers, handles)
-        self.assertTrue(any(n.startswith("## Call CompiledFxGraph ") for n in names))
-
-    @requires_cuda_and_triton
+    @requires_gpu_and_triton
     @unittest.skipIf(not torch.autograd.kineto_available(), "Kineto is required")
     @torch._inductor.config.patch(
         {
@@ -787,11 +703,14 @@ class TestProvenanceTracingStackTraces(TestCase):
             "shape_padding": False,
         }
     )
-    def test_provenance_profiler_markers_repeated_extern_kernel(self):
+    def test_provenance_profiler_markers_repeated_extern_kernel(self, device):
+        device_type = torch.device(device).type
+        activity = self._profiler_activity(device)
+
         def f(a, b, c):
             return (a @ b) @ c
 
-        inputs = [torch.randn(64, 64, device="cuda") for _ in range(3)]
+        inputs = [torch.randn(64, 64, device=device) for _ in range(3)]
         torch._dynamo.reset()
         reset_inductor_kernel_provenance_debug_handle()
         payload_buffer = io.StringIO()
@@ -813,10 +732,10 @@ class TestProvenanceTracingStackTraces(TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             trace_path = os.path.join(tmp, "trace.json")
             with torch.profiler.profile(
-                activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]
+                activities=[ProfilerActivity.CPU, activity]
             ) as prof:
                 compiled(*inputs)
-                torch.cuda.synchronize()
+                torch.accelerator.synchronize(device)
             prof.export_chrome_trace(trace_path)
             with open(trace_path) as trace_file:
                 events = json.load(trace_file)["traceEvents"]
@@ -832,7 +751,7 @@ class TestProvenanceTracingStackTraces(TestCase):
         launches = {
             e["args"]["correlation"]: e
             for e in events
-            if e.get("cat") in ("cuda_runtime", "cuda_driver")
+            if e.get("cat") in (f"{device_type}_runtime", f"{device_type}_driver")
             and "correlation" in e.get("args", {})
         }
         kernel_launches = sorted(
@@ -860,8 +779,7 @@ class TestProvenanceTracingStackTraces(TestCase):
     @torch._inductor.config.patch({"trace.provenance_tracking_level": 2})
     @requires_gpu_and_triton
     @config.patch("shape_padding", False)
-    def test_tlparse_kernel_stack_traces(self):
-        device = GPU_TYPE
+    def test_tlparse_kernel_stack_traces(self, device):
         model = Model4().to(device)
         x = torch.randn(8, 10).to(device)
         a = torch.randn(10, 20).to(device)
@@ -896,14 +814,14 @@ class TestProvenanceTracingStackTraces(TestCase):
             # reset cache
             torch._dynamo.reset()
             reset_inductor_kernel_provenance_debug_handle()
-            with self._setup_provenance_capture() as payload_buffer:
+            with _setup_provenance_capture() as payload_buffer:
                 compiled = torch.compile(model)
                 compiled(*example_inputs)
                 payload_content = payload_buffer.getvalue().strip()
                 data = json.loads(payload_content)
                 self.assertEqual(set(data.keys()), set(expected.keys()))
                 for key, expected_lines in expected.items():
-                    actual_lines = [self.extract_code_line(s) for s in data[key]]
+                    actual_lines = [extract_code_line(s) for s in data[key]]
                     self.assertEqual(
                         sorted(actual_lines),
                         sorted(expected_lines),
@@ -914,17 +832,17 @@ class TestProvenanceTracingStackTraces(TestCase):
         {"trace.provenance_tracking_level": 2, "max_autotune_gemm_backends": "ATEN"}
     )
     @requires_gpu_and_triton
-    def test_deferred_triton_kernels(self):
+    def test_deferred_triton_kernels(self, device):
         def foo(m, inp):
             a = m(inp)
             return a
 
         foo_c = torch.compile(mode="max-autotune-no-cudagraphs")(foo)
 
-        m = torch.nn.Linear(512, 512, bias=True).half().to(GPU_TYPE)
-        inp = torch.rand([1, 512]).half().to(GPU_TYPE)
+        m = torch.nn.Linear(512, 512, bias=True).half().to(device)
+        inp = torch.rand([1, 512]).half().to(device)
 
-        with self._setup_provenance_capture() as payload_buffer:
+        with _setup_provenance_capture() as payload_buffer:
             with torch.no_grad():
                 _, out_code = run_and_get_code(foo_c, m, inp)
             payload_content = payload_buffer.getvalue().strip()
@@ -959,14 +877,15 @@ class TestProvenanceTracingStackTraces(TestCase):
     @requires_gpu_and_triton
     @torch._inductor.config.patch("trace.provenance_tracking_level", 1)
     @config.patch("shape_padding", False)
-    def test_kernel_information_generation(self):
+    def test_kernel_information_generation(self, device):
         """Test basic kernel information generation in AOTI packages."""
 
-        model = Model4().to(GPU_TYPE)
-        x = torch.randn(8, 10, device=GPU_TYPE)
-        a = torch.randn(10, 20, device=GPU_TYPE)
-        b = torch.randn(20, 30, device=GPU_TYPE)
-        c = _bias_like_addmm_input(GPU_TYPE)
+        device_type = torch.device(device).type
+        model = Model4().to(device)
+        x = torch.randn(8, 10, device=device)
+        a = torch.randn(10, 20, device=device)
+        b = torch.randn(20, 30, device=device)
+        c = _bias_like_addmm_input(device)
         inputs = (x, a, b, c)
 
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -1031,14 +950,14 @@ class TestProvenanceTracingStackTraces(TestCase):
                     ],
                     "pre_grad_nodes": ["gelu_default", "addmm_default"],
                 },
-                f"aoti_torch_{GPU_TYPE}_mm_out:1": {
+                f"aoti_torch_{device_type}_mm_out:1": {
                     "stack_traces": [
                         "x = self.fc1(x)",
                     ],
                     "post_grad_nodes": ["mm_default_1"],
                     "pre_grad_nodes": ["linear_default"],
                 },
-                f"aoti_torch_{GPU_TYPE}_mm_out:4": {
+                f"aoti_torch_{device_type}_mm_out:4": {
                     "stack_traces": [
                         "y = torch.addmm(c, d, b)",
                     ],
@@ -1071,7 +990,7 @@ class TestProvenanceTracingStackTraces(TestCase):
             triton_poi_0 = kernel_info["triton_poi_fused_addmm_relu_sigmoid_0:2"]
             self.assertIsNone(triton_poi_0["extern_semantic_key"])
 
-            mm_out_1 = kernel_info[f"aoti_torch_{GPU_TYPE}_mm_out:1"]
+            mm_out_1 = kernel_info[f"aoti_torch_{device_type}_mm_out:1"]
             # Single pre_grad_node "linear_default" -> extern_semantic_key fallback
             self.assertEqual(mm_out_1["extern_semantic_key"], "linear_default")
             self.assertEqual(mm_out_1["input_shapes"], [[8, 10], [10, 16]])
@@ -1081,7 +1000,7 @@ class TestProvenanceTracingStackTraces(TestCase):
             self.assertEqual(mm_out_1["output_shape"], [8, 16])
             self.assertEqual(mm_out_1["output_dtype"], "torch.float32")
 
-            mm_out_4 = kernel_info[f"aoti_torch_{GPU_TYPE}_mm_out:4"]
+            mm_out_4 = kernel_info[f"aoti_torch_{device_type}_mm_out:4"]
             self.assertEqual(mm_out_4["extern_semantic_key"], "addmm_default")
             self.assertEqual(mm_out_4["input_shapes"], [[10, 20], [20, 30]])
             self.assertEqual(
@@ -1090,33 +1009,6 @@ class TestProvenanceTracingStackTraces(TestCase):
             self.assertEqual(mm_out_4["output_shape"], [10, 30])
             self.assertEqual(mm_out_4["output_dtype"], "torch.float32")
 
-    def _aoti_compile_and_load(self, model, inputs, temp_dir):
-        ep = torch.export.export(model, inputs, strict=False)
-        pt2_file = os.path.join(temp_dir, "model.pt2")
-        torch._inductor.aoti_compile_and_package(ep, package_path=pt2_file)
-        with zipfile.ZipFile(pt2_file) as zip_ref:
-            names = [
-                n for n in zip_ref.namelist() if n.endswith("/kernel_information.json")
-            ]
-            self.assertEqual(len(names), 1, "expected one kernel_information.json")
-            kernel_info = json.loads(zip_ref.read(names[0]))
-            (cpp,) = [n for n in zip_ref.namelist() if n.endswith(".wrapper.cpp")]
-            wrapper_src = zip_ref.read(cpp).decode()
-        return torch._inductor.aoti_load_package(pt2_file), kernel_info, wrapper_src
-
-    def _call_site_records(self, prof):
-        records = sorted(
-            (e for e in prof.events() if e.name.startswith("inductor_provenance:")),
-            key=lambda e: e.time_range.start,
-        )
-        (wrapper,) = [e for e in prof.events() if e.name == "inductor_wrapper_call"]
-        # Each record ends before the next starts, and the last inside the wrapper call.
-        next_starts = [e.time_range.start for e in records[1:]]
-        for e, bound in zip(records, next_starts + [wrapper.time_range.end]):
-            self.assertLessEqual(e.time_range.end, bound, e.name)
-        return records
-
-    @requires_cuda_and_triton
     @unittest.skipIf(not torch.autograd.kineto_available(), "Kineto is required")
     @config.patch(
         {
@@ -1126,7 +1018,11 @@ class TestProvenanceTracingStackTraces(TestCase):
             "force_disable_caches": True,
         }
     )
-    def test_provenance_profiler_markers_aoti_links_launches_to_call_sites(self):
+    def test_provenance_profiler_markers_aoti_links_launches_to_call_sites(
+        self, device
+    ):
+        activity = self._profiler_activity(device)
+
         class Model(torch.nn.Module):
             def __init__(self):
                 super().__init__()
@@ -1136,24 +1032,24 @@ class TestProvenanceTracingStackTraces(TestCase):
                 # Identical pointwise source: one kernel name, two call sites.
                 return self.fc(x.sin()), y.sin()
 
-        inputs = (torch.randn(8, 32, device="cuda"), torch.randn(8, 32, device="cuda"))
+        inputs = (torch.randn(8, 32, device=device), torch.randn(8, 32, device=device))
         with tempfile.TemporaryDirectory() as temp_dir:
-            runner, kernel_info, _ = self._aoti_compile_and_load(
-                Model().cuda(), inputs, temp_dir
+            runner, kernel_info, _ = _aoti_compile_and_load(
+                self, Model().to(device), inputs, temp_dir
             )
             runner(*inputs)
-            torch.cuda.synchronize()
+            torch.accelerator.synchronize(device)
             with torch.profiler.profile(
-                activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]
+                activities=[ProfilerActivity.CPU, activity]
             ) as prof:
                 runner(*inputs)
-                torch.cuda.synchronize()
+                torch.accelerator.synchronize(device)
             trace_path = os.path.join(temp_dir, "trace.json")
             prof.export_chrome_trace(trace_path)
             with open(trace_path) as f:
                 events = json.load(f)["traceEvents"]
 
-        self._call_site_records(prof)
+        _call_site_records(self, prof)
         prefix = "inductor_provenance:"
         records = [
             e
@@ -1178,6 +1074,10 @@ class TestProvenanceTracingStackTraces(TestCase):
         triton_kernels = [k.rpartition(":")[0] for k in kernel_info if "triton_" in k]
         self.assertEqual(len(triton_kernels), 2)
         self.assertEqual(len(set(triton_kernels)), 1)
+
+
+class TestProvenanceTracingStackTracesGeneric(TestCase):
+    hw_classification = HardwareClassification.GENERIC
 
     @config.patch(
         {
@@ -1208,8 +1108,8 @@ class TestProvenanceTracingStackTraces(TestCase):
         }
         with tempfile.TemporaryDirectory() as temp_dir:
             with config.patch(patches):
-                runner, kernel_info, wrapper_src = self._aoti_compile_and_load(
-                    model, inputs, temp_dir
+                runner, kernel_info, wrapper_src = _aoti_compile_and_load(
+                    self, model, inputs, temp_dir
                 )
             self.assertEqual(runner(*inputs), model(*inputs))
             with torch.profiler.profile(activities=[ProfilerActivity.CPU]) as prof:
@@ -1225,7 +1125,7 @@ class TestProvenanceTracingStackTraces(TestCase):
         FileCheck().check_count(decl, num_entry_points, exactly=True).run(wrapper_src)
         self.assertTrue(any(k.startswith("aoti_torch_cpu_") for k in kernel_info))
         self.assertGreater(sum(k.startswith("cpp_") for k in kernel_info), 1)
-        records = self._call_site_records(prof)
+        records = _call_site_records(self, prof)
         self.assertEqual(
             {e.name.removeprefix("inductor_provenance:") for e in records},
             set(kernel_info),
@@ -1256,13 +1156,13 @@ class TestProvenanceTracingStackTraces(TestCase):
             torch.randn(8),
         )
         with tempfile.TemporaryDirectory() as temp_dir:
-            runner, kernel_info, _ = self._aoti_compile_and_load(
-                model, inputs, temp_dir
+            runner, kernel_info, _ = _aoti_compile_and_load(
+                self, model, inputs, temp_dir
             )
             self.assertEqual(runner(*inputs), model(*inputs))
             with torch.profiler.profile(activities=[ProfilerActivity.CPU]) as prof:
                 runner(*inputs)
-        records = self._call_site_records(prof)
+        records = _call_site_records(self, prof)
         keys = [e.name.removeprefix("inductor_provenance:") for e in records]
         self.assertEqual(set(keys), set(kernel_info))
         # Each fallback gets its own call site between the two fused kernels.
@@ -1282,6 +1182,134 @@ class TestProvenanceTracingStackTraces(TestCase):
             and index_put.time_range.end <= r.time_range.end
         ]
         self.assertEqual(enclosing.name, f"inductor_provenance:{keys[2]}")
+
+    @torch._inductor.config.patch({"trace.provenance_tracking_level": 2})
+    def test_tlparse_kernel_stack_traces_cpu(self):
+        model = Model4()
+        example_inputs = (
+            torch.randn(8, 10),
+            torch.randn(10, 20),
+            torch.randn(20, 30),
+            torch.randn(10, 30),
+        )
+
+        expected = {
+            "cpp_fused_mul_0:2": [
+                "d = a * 3.14",
+            ],
+            "cpp_fused_gelu_relu_sigmoid_threshold_backward_1:4": [
+                "z = torch.nn.functional.gelu(y)",
+                "x = self.relu(x)",
+                "x = self.sigmoid(x)",
+            ],
+            "extern_kernels.addmm:1": [
+                "x = self.fc1(x)",
+            ],
+            "extern_kernels.addmm:3": [
+                "y = torch.addmm(c, d, b)",
+            ],
+        }
+
+        compiled = torch.compile(model)
+        for _ in range(2):
+            torch._dynamo.reset()
+            reset_inductor_kernel_provenance_debug_handle()
+            with _setup_provenance_capture() as payload_buffer:
+                compiled = torch.compile(model)
+                compiled(*example_inputs)
+                payload_content = payload_buffer.getvalue().strip()
+                data = json.loads(payload_content)
+                self.assertEqual(set(data.keys()), set(expected.keys()))
+                for key, expected_lines in expected.items():
+                    actual_lines = [extract_code_line(s) for s in data[key]]
+                    self.assertEqual(
+                        sorted(actual_lines),
+                        sorted(expected_lines),
+                        lambda msg: f"{msg}\nMismatch for key: {key}",
+                    )
+
+    @torch._inductor.config.patch(
+        {
+            "trace.provenance_tracking_level": 2,
+            "trace.provenance_profiler_markers": True,
+        }
+    )
+    def test_provenance_profiler_markers_cpu(self):
+        model = Model4()
+        example_inputs = (
+            torch.randn(8, 10),
+            torch.randn(10, 20),
+            torch.randn(20, 30),
+            torch.randn(10, 30),
+        )
+        torch._dynamo.reset()
+        reset_inductor_kernel_provenance_debug_handle()
+        with _setup_provenance_capture() as payload_buffer:
+            compiled = torch.compile(model)
+            _, (code,) = run_and_get_code(compiled, *example_inputs)
+            handles = set(json.loads(payload_buffer.getvalue().strip()))
+
+        FileCheck().check("[Provenance debug handles] cpp_fused_mul_0:2").check_next(
+            "with torch._C._profiler._RecordFunctionFast('inductor_provenance:cpp_fused_mul_0:2'): pass"
+        ).run(code)
+
+        with torch.profiler.profile() as prof:
+            compiled(*example_inputs)
+        prefix = "inductor_provenance:"
+        markers = {
+            e.name.removeprefix(prefix)
+            for e in prof.events()
+            if e.name.startswith(prefix)
+        }
+        self.assertEqual(markers, handles)
+
+    @unittest.skipIf(not torch.autograd.kineto_available(), "Kineto is required")
+    @torch._inductor.config.patch(
+        {
+            "trace.provenance_tracking_level": 2,
+            "trace.provenance_profiler_markers": True,
+        }
+    )
+    def test_provenance_profiler_markers_without_python_profiler_cpu(self):
+        model = Model4()
+        example_inputs = (
+            torch.randn(8, 10),
+            torch.randn(10, 20),
+            torch.randn(20, 30),
+            torch.randn(10, 30),
+        )
+        torch._dynamo.reset()
+        reset_inductor_kernel_provenance_debug_handle()
+        with _setup_provenance_capture() as payload_buffer:
+            compiled = torch.compile(model)
+            compiled(*example_inputs)
+            handles = set(json.loads(payload_buffer.getvalue().strip()))
+
+        # Like an on-demand (Kineto daemon) session: enable the native profiler
+        # with global callbacks and no Python profiler context, so the Python
+        # profiler flag stays False.
+        profiler_config = ProfilerConfig(
+            ProfilerState.KINETO,
+            False,
+            False,
+            False,
+            False,
+            False,
+            _ExperimentalConfig(profile_all_threads=True),
+        )
+        activities = {ProfilerActivity.CPU}
+        _prepare_profiler(profiler_config, activities)
+        _enable_profiler(profiler_config, activities)
+        try:
+            self.assertFalse(torch.autograd.profiler._is_profiler_enabled)
+            compiled(*example_inputs)
+        finally:
+            names = [e.name() for e in _disable_profiler().events()]
+
+        prefix = "inductor_provenance:"
+        markers = {n.removeprefix(prefix) for n in names if n.startswith(prefix)}
+        self.assertEqual(markers, handles)
+        self.assertTrue(any(n.startswith("## Call CompiledFxGraph ") for n in names))
 
     @torch._inductor.config.patch("trace.provenance_tracking_level", 0)
     def test_no_kernel_information_without_provenance_tracking(self):
@@ -1349,7 +1377,7 @@ class TestProvenanceTracingStackTraces(TestCase):
 
         model = Foo()
         x = torch.randn(20, 16, 50, 100)
-        with self._setup_provenance_capture() as payload_buffer:
+        with _setup_provenance_capture() as payload_buffer:
             reset_inductor_kernel_provenance_debug_handle()
             ep = torch.export.export(model, (x,))
             torch._inductor.aoti_compile_and_package(ep)
@@ -1598,7 +1626,7 @@ class TestProvenanceTracingStackTraces(TestCase):
             self.assertNotIn("output_dtype", non_tensor_output_metadata)
 
 
-instantiate_parametrized_tests(TestProvenanceTracingStackTraces)
+instantiate_parametrized_tests(TestProvenanceTracingStackTracesGeneric)
 
 
 class ProvenanceTracingKernelContextTemplate:
@@ -2053,6 +2081,9 @@ class TestProvenanceTracingModuleFqn(TestCase):
         self.assertEqual([r["weight_fqns"] for r in records if r["weight_fqns"]], [])
 
 
+instantiate_device_type_tests(
+    TestProvenanceTracingStackTracesDevice, globals(), except_for="cpu", allow_xpu=True
+)
 instantiate_parametrized_tests(TestProvenanceTracingModuleFqn)
 
 
