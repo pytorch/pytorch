@@ -8,6 +8,7 @@ import sympy
 from sympy import Expr
 
 import torch
+from torch._prims_common import is_integer_dtype
 from torch.utils._sympy.value_ranges import (
     AllIn,
     bound_sympy,
@@ -246,9 +247,13 @@ class ValueRangeAnalysis(SymPyValueRangeAnalysis, DefaultHandler):
                 return ValueRanges.wrap(cast(val, dtype))
             else:
                 return ValueRanges(cast(0, dtype), cast(1, dtype))
-        else:
-            # int to float or float to int
-            return ValueRanges(cast(x.lower, dtype), cast(x.upper, dtype))
+        if is_integer_dtype(dtype) and dtype != torch.int64:
+            info = torch.iinfo(dtype)
+            if not (info.min <= x.lower and x.upper <= info.max):
+                # The cast wraps the values the dtype cannot hold
+                return ValueRanges(info.min, info.max)
+        # int to float or float to int
+        return ValueRanges(cast(x.lower, dtype), cast(x.upper, dtype))
 
     @staticmethod
     # pyrefly: ignore [bad-override]
